@@ -51,6 +51,7 @@ kern:/> ls /bin | wc -l
 | Pipes | 64 KiB pipes with EOF and EPIPE, close-on-spawn descriptors |
 | Clock | Date and time from the CMOS real-time clock |
 | Drivers | Framebuffer text console (with ANSI colours), PS/2 keyboard, buffered serial port |
+| C programs | musl 1.2.5 ported to Kern: its system-call layer is replaced by a translation onto Kern's calls (`libc/`), so stdio, malloc, files, directories, signals, time and thread-local storage work in C; `chello` and `ctest` are built with it |
 | User space | `ulib` (mini standard library); a shell (`init`) with pipelines, redirection, job control and history; `ls`, `cat`, `echo`, `wc`, `mkdir`, `rm`, `ps`, `kill`, `sleep`, `date`; demo programs |
 
 ## Project layout
@@ -82,7 +83,9 @@ kern/
 │   ├── hello/          prints with pauses (run several with `hello &`)
 │   ├── spin/           hogs the CPU to show preemption
 │   ├── crash/          writes to kernel memory to show protection
-│   └── selftest/       kernel checks run by `make test`
+│   ├── selftest/       kernel checks run by `make test`
+│   └── c/              C programs (built with musl): chello, ctest
+├── libc/overlay/       Kern's replacement for musl's system-call layer
 ├── tools/kfs.py        KFS disk images: mkfs, check, ls, cat, put
 └── tests/run.py        boots the test ISOs in QEMU and checks the results
 ```
@@ -95,7 +98,7 @@ You need Linux (WSL works on Windows), plus:
 # Rust, with the standard library source
 rustup component add rust-src
 # Debian/Ubuntu
-sudo apt install build-essential git xorriso
+sudo apt install build-essential git xorriso curl
 # optional, to test in a VM
 sudo apt install qemu-system-x86 ovmf
 ```
@@ -108,6 +111,8 @@ make run        # test in QEMU, legacy BIOS (with disk.img as an NVMe SSD at /di
 make run-uefi   # test in QEMU, UEFI
 make test       # automated tests in QEMU (needs python3)
 ```
+
+The first build also downloads musl (checked against a pinned SHA-256) into `musl/` and builds it with Kern's overlay; `make distclean` removes it.
 
 The Makefile sets `RUSTC_BOOTSTRAP=1` so a stable Rust toolchain can rebuild `core`/`alloc` for the bare-metal targets. With a nightly toolchain that variable is unnecessary. The kernel is built for `x86_64-unknown-none`; user programs for `user/x86_64-kern-user.json`, the same target with SSE floating point enabled.
 
@@ -151,6 +156,8 @@ Nothing is written to the internal disk. The kernel does drive NVMe SSDs, but it
 
 **Add a user program:** copy `user/hello`, then add it to `members` in `user/Cargo.toml` and `PROGRAMS` in the Makefile. It ends up in `/bin`, and the shell can run it by name, with arguments (`ulib::args()`).
 
+**Add a C program:** put it in `user/c/NAME.c` and add `NAME` to `C_PROGRAMS` in the Makefile. It is built with `musl/install/bin/musl-gcc -static`. What doesn't work: `fork` (Kern starts programs with `spawn`), sockets, `poll`/`select`, memory-mapped files, `siginfo` in signal handlers. Each Linux call musl makes is translated in `libc/overlay/src/kern/syscall.c`; anything missing there fails with ENOSYS.
+
 **Add a system call:** add a number in `syscall_dispatch` (`kernel/src/syscall/mod.rs`) and a handler in `file.rs`, `process.rs` or `memory.rs` next to it, plus a wrapper in `user/ulib`. Only touch user memory through `copy_from_user` / `copy_to_user`; with SMAP on, anything else faults. Add a check for it to `user/selftest` and run `make test`.
 
 **Add a kernel thread:** `task::spawn_kernel("name", function, arg)`.
@@ -159,7 +166,7 @@ Nothing is written to the internal disk. The kernel does drive NVMe SSDs, but it
 
 ### Suggested next steps, roughly in order
 
-1. **A C library:** port a small libc (a musl subset) onto Kern's system calls, so C programs build and run.
+1. **C library, part 2:** POSIX threads (musl's `pthread_create` on Kern's `thread_create`, which `libc/` already maps), `posix_spawn` on Kern's `spawn`, so C programs can start others, and timeouts in Kern's futexes.
 2. **SMP, part 3:** split the scheduler lock, so the per-CPU queues stop sharing one lock.
 3. **PCI enumeration** through ACPI MCFG; it's the gateway to every modern device.
 4. **Storage, part 2:** interrupt-driven NVMe with several commands in flight, AHCI for SATA disks, partitions (GPT), a journal for KFS, and FAT32 for exchanging files.

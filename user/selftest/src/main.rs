@@ -214,6 +214,7 @@ fn run_all() -> i32 {
     exec(&mut t);
     handlers(&mut t);
     threads::suite(&mut t);
+    c_programs(&mut t);
     leaks(&mut t);
     println!("selftest: {} checks, {} failed", t.run, t.failed);
     t.failed as i32
@@ -944,6 +945,16 @@ fn signals(t: &mut Suite) {
     let t2 = ulib::time_ms();
     check!(t, "time_ms is plausible", t1 > 1_577_836_800_000, "{}", t1);
     check!(t, "time_ms advances", (90..300).contains(&(t2 - t1)), "{} ms", t2 - t1);
+}
+
+/// Programs written in C, on musl (libc/).
+fn c_programs(t: &mut Suite) {
+    let r = ulib::spawn("chello", &["one", "two"]).and_then(ulib::wait);
+    check!(t, "a C program runs", r == exited(0), "{:?}", r);
+    let r = ulib::spawn("ctest", &[]).and_then(ulib::wait);
+    check!(t, "the C library works (ctest)", r == exited(0), "{:?} failed checks", r);
+    let r = ulib::spawn("ctest", &["exec", "/bin/selftest", "exit", "5"]).and_then(ulib::wait);
+    check!(t, "execv from C", r == exited(5), "{:?}", r);
 }
 
 fn leaks(t: &mut Suite) {

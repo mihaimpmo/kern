@@ -1,6 +1,7 @@
 target/
 iso_root/
 limine/
+musl/
 *.iso
 build/
 __pycache__/

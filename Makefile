@@ -1,8 +1,12 @@
-# Kern build. Needs: Rust (with the rust-src component), xorriso, git, make, a C compiler.
+# Kern build. Needs: Rust (with the rust-src component), xorriso, git, make, curl, gcc.
 # Optional: qemu-system-x86_64 and OVMF to test without real hardware.
 
 LIMINE_VERSION := v11.4.1-binary
+MUSL_VERSION   := 1.2.5
+MUSL_SHA256    := a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
 PROGRAMS       := init hello spin crash selftest ls cat mkdir rm echo ps sleep kill date wc mv df
+# C programs (user/c/NAME.c), built against musl.
+C_PROGRAMS     := chello ctest
 ISO            := kern.iso
 TEST_ISO       := kern-test.iso
 DISK           := disk.img
@@ -18,9 +22,15 @@ KERNEL   := kernel/target/x86_64-unknown-none/release/kern
 # Staging area for the initramfs (unpacked into / at boot).
 INITRD   := build/initrd
 USER_DIR := user/target/x86_64-kern-user/release
+# musl, ported to Kern: libc/overlay replaces its system-call layer (see
+# libc/overlay/src/kern/syscall.c). musl-gcc wraps the host's gcc.
+MUSL     := musl/install
+MUSL_GCC := $(MUSL)/bin/musl-gcc
+C_DIR    := build/c
+C_FLAGS  := -static -no-pie -O2 -Wall -Wextra
 OVMF     ?= $(firstword $(wildcard /usr/share/ovmf/OVMF.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF.4m.fd /usr/share/OVMF/OVMF_CODE_4M.fd))
 
-.PHONY: all kernel user iso run run-uefi test clean distclean
+.PHONY: all kernel user libc iso run run-uefi test clean distclean
 all: $(ISO)
 
 kernel:
@@ -34,6 +44,27 @@ limine/limine:
 	git clone --depth 1 --branch $(LIMINE_VERSION) https://github.com/limine-bootloader/limine.git limine
 	$(MAKE) -C limine
 
+musl/musl-$(MUSL_VERSION).tar.gz:
+	mkdir -p musl
+	curl -sSfL -o $@.part https://musl.libc.org/releases/musl-$(MUSL_VERSION).tar.gz
+	echo "$(MUSL_SHA256)  $@.part" | sha256sum -c --quiet
+	mv $@.part $@
+
+musl/src/config.mak: musl/musl-$(MUSL_VERSION).tar.gz
+	rm -rf musl/src && mkdir -p musl/src
+	tar xzf $< -C musl/src --strip-components=1
+	cd musl/src && ./configure --prefix=$(CURDIR)/$(MUSL) --disable-shared CC=gcc >/dev/null
+
+$(MUSL)/lib/libc.a: musl/src/config.mak $(shell find libc/overlay -type f)
+	cp -r libc/overlay/. musl/src/
+	$(MAKE) -C musl/src install >/dev/null
+
+libc: $(MUSL)/lib/libc.a
+
+$(C_DIR)/%: user/c/%.c $(MUSL)/lib/libc.a
+	mkdir -p $(C_DIR)
+	$(MUSL_GCC) $(C_FLAGS) -o $@ $<
+
 # $(call make_iso,OUTPUT,COMMAND): stage everything in iso_root, run COMMAND
 # (to adjust the staged limine.conf), then write a hybrid BIOS/UEFI ISO.
 # Programs go into /bin of the initramfs, a ustar archive Limine loads.
@@ -42,6 +73,7 @@ define make_iso
 	mkdir -p iso_root/boot/limine iso_root/EFI/BOOT $(INITRD)/bin
 	cp $(KERNEL) iso_root/boot/kernel
 	for p in $(PROGRAMS); do cp $(USER_DIR)/$$p $(INITRD)/bin/$$p; done
+	for p in $(C_PROGRAMS); do cp $(C_DIR)/$$p $(INITRD)/bin/$$p; done
 	tar --format=ustar --owner=0 --group=0 --numeric-owner -cf iso_root/boot/initrd.tar -C $(INITRD) bin
 	cp limine.conf limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin iso_root/boot/limine/
 	cp limine/BOOTX64.EFI limine/BOOTIA32.EFI iso_root/EFI/BOOT/
@@ -54,11 +86,13 @@ define make_iso
 	./limine/limine bios-install $(1) >/dev/null 2>&1
 endef
 
-$(ISO): kernel user limine/limine limine.conf
+C_BINS := $(addprefix $(C_DIR)/,$(C_PROGRAMS))
+
+$(ISO): kernel user $(C_BINS) limine/limine limine.conf
 	$(call make_iso,$(ISO),true)
 	@echo "Built $(ISO). Write it to a USB stick (dd / Rufus in DD mode) to boot real hardware."
 
-$(TEST_ISO): kernel user limine/limine limine.conf
+$(TEST_ISO): kernel user $(C_BINS) limine/limine limine.conf
 	$(call make_iso,$(TEST_ISO),sed -i -e 's/^timeout:.*/timeout: 0/' \
 		-e 's|^\(    path: .*\)|\1\n    cmdline: $(TEST_CMDLINE)|' iso_root/boot/limine/limine.conf)
 
@@ -87,4 +121,4 @@ clean:
 	cd user && cargo clean
 
 distclean: clean
-	rm -rf limine
+	rm -rf limine musl
