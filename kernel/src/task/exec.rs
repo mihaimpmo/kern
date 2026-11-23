@@ -6,10 +6,14 @@
 //!   argc
 //!   argv[0] .. argv[argc - 1], NULL     pointers to NUL-terminated strings
 //!   NULL                                 (empty environment)
-//!   AT_NULL, 0                           (empty auxiliary vector)
+//!   auxiliary vector: (type, value) pairs, then AT_NULL, 0
 //!   ...the strings themselves, near the top of the stack
+//!
+//! The auxiliary vector has AT_PAGESZ and AT_ENTRY, and AT_PHDR, AT_PHENT
+//! and AT_PHNUM when a segment loads the program headers (as a static C
+//! program linked the usual way has).
 
-use super::elf;
+use super::elf::{self, Loaded};
 use crate::mm::uspace::{MemError, Prot, UserSpace, STACK_BOTTOM, STACK_TOP};
 use alloc::vec::Vec;
 
@@ -49,11 +53,18 @@ pub fn load(elf_image: &[u8], args: &[&[u8]]) -> Result<Image, LoadError> {
     let program = elf::load(&mut space, elf_image)?;
     space.set_heap_start(program.end);
     space.add_region(STACK_BOTTOM, STACK_TOP, Prot::RW).map_err(|_| LoadError::NoMemory)?;
-    let stack = write_entry_block(&mut space, args).map_err(|_| LoadError::NoMemory)?;
+    let stack = write_entry_block(&mut space, args, &program).map_err(|_| LoadError::NoMemory)?;
     Ok(Image { space, entry: program.entry, stack })
 }
 
-fn write_entry_block(space: &mut UserSpace, args: &[&[u8]]) -> Result<u64, MemError> {
+const AT_NULL: u64 = 0;
+const AT_PHDR: u64 = 3;
+const AT_PHENT: u64 = 4;
+const AT_PHNUM: u64 = 5;
+const AT_PAGESZ: u64 = 6;
+const AT_ENTRY: u64 = 9;
+
+fn write_entry_block(space: &mut UserSpace, args: &[&[u8]], program: &Loaded) -> Result<u64, MemError> {
     // Strings first, from the top down.
     let mut sp = STACK_TOP;
     let mut pointers = Vec::with_capacity(args.len());
@@ -65,11 +76,16 @@ fn write_entry_block(space: &mut UserSpace, args: &[&[u8]]) -> Result<u64, MemEr
     }
     pointers.reverse();
 
-    // argc, argv[], NULL, envp NULL, AT_NULL pair.
-    let mut block: Vec<u64> = Vec::with_capacity(args.len() + 5);
+    // argc, argv[], NULL, envp NULL, auxiliary vector.
+    let mut block: Vec<u64> = Vec::with_capacity(args.len() + 16);
     block.push(args.len() as u64);
     block.extend_from_slice(&pointers);
-    block.extend_from_slice(&[0, 0, 0, 0]);
+    block.extend_from_slice(&[0, 0]);
+    block.extend_from_slice(&[AT_PAGESZ, crate::mm::PAGE_SIZE, AT_ENTRY, program.entry]);
+    if let Some((at, count, size)) = program.phdr {
+        block.extend_from_slice(&[AT_PHDR, at, AT_PHNUM, count, AT_PHENT, size]);
+    }
+    block.extend_from_slice(&[AT_NULL, 0]);
 
     sp = (sp - block.len() as u64 * 8) & !0xf;
     let bytes: Vec<u8> = block.iter().flat_map(|w| w.to_le_bytes()).collect();

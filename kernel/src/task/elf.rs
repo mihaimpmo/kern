@@ -45,6 +45,10 @@ pub struct Loaded {
     pub entry: u64,
     /// End of the highest segment: the heap starts after it.
     pub end: u64,
+    /// Where the program headers are in memory, if a segment loads them,
+    /// with their count and entry size (for the auxiliary vector: a C
+    /// library finds its thread-local storage template through them).
+    pub phdr: Option<(u64, u64, u64)>,
 }
 
 /// Add a region for every loadable segment and copy in its contents
@@ -69,6 +73,7 @@ pub fn load(space: &mut UserSpace, image: &[u8]) -> Result<Loaded, LoadError> {
     }
 
     let mut highest = 0;
+    let mut phdr = None;
     // All offsets and sizes come from the file, so every sum is checked.
     let in_image = |offset: u64, len: u64| offset.checked_add(len).map_or(false, |end| end <= image.len() as u64);
     for i in 0..h.phnum as u64 {
@@ -100,9 +105,12 @@ pub fn load(space: &mut UserSpace, image: &[u8]) -> Result<Loaded, LoadError> {
             MemError::NoMemory => LoadError::NoMemory,
             _ => BadElf("overlapping segments"),
         })?;
+        if (ph.offset..ph.offset + ph.filesz).contains(&h.phoff) {
+            phdr = Some((ph.vaddr + (h.phoff - ph.offset), h.phnum as u64, h.phentsize as u64));
+        }
         let contents = &image[ph.offset as usize..(ph.offset + ph.filesz) as usize];
         space.load(ph.vaddr, contents).map_err(|_| LoadError::NoMemory)?;
         highest = highest.max(end);
     }
-    Ok(Loaded { entry: h.entry, end: highest })
+    Ok(Loaded { entry: h.entry, end: highest, phdr })
 }
