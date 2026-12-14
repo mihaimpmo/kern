@@ -7,7 +7,7 @@
 //! while the pipe is full, and fails with BrokenPipe once the read end is
 //! closed.
 
-use super::{FsError, Inode, Kind, Result};
+use super::{poll, FsError, Inode, Kind, Result};
 use crate::sync::SpinLock;
 use crate::task::WaitQueue;
 use alloc::{collections::VecDeque, sync::Arc};
@@ -54,6 +54,15 @@ impl Inode for ReadEnd {
         self.0.state.lock().data.len() as u64
     }
 
+    fn poll(&self) -> u16 {
+        let state = self.0.state.lock();
+        match (state.data.is_empty(), state.writer_open) {
+            (false, _) => poll::POLLIN,
+            (true, false) => poll::POLLIN | poll::POLLHUP, // reads see EOF
+            (true, true) => 0,
+        }
+    }
+
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize> {
         let pipe = &self.0;
         let mut state = pipe.state.lock();
@@ -69,6 +78,7 @@ impl Inode for ReadEnd {
         }
         drop(state);
         pipe.writable.wake_all();
+        poll::changed();
         Ok(n)
     }
 }
@@ -84,6 +94,15 @@ impl Inode for WriteEnd {
 
     fn size(&self) -> u64 {
         self.0.state.lock().data.len() as u64
+    }
+
+    fn poll(&self) -> u16 {
+        let state = self.0.state.lock();
+        match (state.reader_open, state.data.len() < CAPACITY) {
+            (false, _) => poll::POLLOUT | poll::POLLERR, // writes fail at once
+            (true, true) => poll::POLLOUT,
+            (true, false) => 0,
+        }
     }
 
     /// Writes everything, waiting for room as needed.
@@ -107,6 +126,7 @@ impl Inode for WriteEnd {
             written += n;
             drop(state);
             pipe.readable.wake_all();
+            poll::changed();
         }
         Ok(written)
     }
@@ -116,6 +136,7 @@ impl Drop for ReadEnd {
     fn drop(&mut self) {
         self.0.state.lock().reader_open = false;
         self.0.writable.wake_all();
+        poll::changed();
     }
 }
 
@@ -123,5 +144,6 @@ impl Drop for WriteEnd {
     fn drop(&mut self) {
         self.0.state.lock().writer_open = false;
         self.0.readable.wake_all();
+        poll::changed();
     }
 }

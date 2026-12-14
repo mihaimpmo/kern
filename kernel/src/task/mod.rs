@@ -123,6 +123,10 @@ pub struct Task {
     /// Saved x87/SSE registers, for user tasks (the kernel doesn't use them).
     fpu: Option<Box<FpuState>>,
     wake_at: u64,
+    /// Blocked on a wait queue with a deadline (`wake_at`): the timer wakes
+    /// it then, and sets `timed_out`.
+    timed_block: bool,
+    timed_out: bool,
     /// Where it enters user mode for the first time, and with what in rdi.
     user_entry: u64,
     user_stack: u64,
@@ -140,6 +144,9 @@ pub struct Task {
     /// On a leader: its process has ended (`end_process` has run), though
     /// some of its threads may not be zombies yet.
     ended: bool,
+    /// The process group it was in, kept when `reap` drops `process`, so
+    /// that `wait` on a group still finds it.
+    final_pgid: Pid,
 }
 
 impl Task {
@@ -160,6 +167,8 @@ impl Task {
             pml4: vmm::kernel_pml4(),
             fpu: None,
             wake_at: 0,
+            timed_block: false,
+            timed_out: false,
             user_entry: 0,
             user_stack: 0,
             user_arg: 0,
@@ -168,7 +177,12 @@ impl Task {
             doomed: false,
             exiting: false,
             ended: false,
+            final_pgid: 0,
         }
+    }
+
+    fn pgid(&self) -> Pid {
+        self.process.as_ref().map_or(self.final_pgid, |p| p.pgid.load(Ordering::Relaxed))
     }
 
     fn alive(&self) -> bool {
@@ -215,7 +229,21 @@ impl Process {
 pub struct Inherit {
     pub files: FdTable,
     pub cwd: String,
+    /// 0: a new group, named after the new process.
     pub pgid: Pid,
+    /// The signal mask it starts with, and the signals it ignores; every
+    /// other signal starts at its default action.
+    pub blocked: u64,
+    pub ignored: u64,
+    /// Its environment: NAME=value strings.
+    pub env: Vec<Vec<u8>>,
+}
+
+impl Inherit {
+    /// Nothing blocked or ignored, and an empty environment.
+    pub fn new(files: FdTable, cwd: String, pgid: Pid) -> Inherit {
+        Inherit { files, cwd, pgid, blocked: 0, ignored: 0, env: Vec::new() }
+    }
 }
 
 /// What the scheduler knows about one CPU.
@@ -460,6 +488,10 @@ fn insert(s: &mut Scheduler, mut task: Box<Task>) -> Pid {
     if task.tgid == 0 {
         task.tgid = pid;
     }
+    // A new process asked for a group of its own (`Inherit::pgid` 0).
+    if let Some(p) = &task.process {
+        let _ = p.pgid.compare_exchange(0, pid, Ordering::Relaxed, Ordering::Relaxed);
+    }
     s.tasks.insert(pid, task);
     s.make_ready(pid);
     pid
@@ -479,11 +511,15 @@ fn spawn_user(
     image: &[u8],
     args: &[&[u8]],
     parent: Option<Pid>,
-    inherit: Inherit,
+    mut inherit: Inherit,
 ) -> Result<Pid, exec::LoadError> {
-    let image = exec::load(image, args)?;
+    let env = core::mem::take(&mut inherit.env);
+    let env: Vec<&[u8]> = env.iter().map(|e| e.as_slice()).collect();
+    let image = exec::load(image, args, &env)?;
+    let signals = signal::Signals::for_spawn(inherit.blocked, inherit.ignored);
     let process = Arc::new(Process::new(image.space, inherit));
-    let task = new_user_task(name, parent, process, image.entry, image.stack).ok_or(exec::LoadError::NoMemory)?;
+    let mut task = new_user_task(name, parent, process, image.entry, image.stack).ok_or(exec::LoadError::NoMemory)?;
+    task.signals = signals;
     Ok(insert(&mut SCHED.lock(), task))
 }
 
@@ -560,11 +596,11 @@ fn read_program(cwd: &str, path: &str) -> Result<(String, Vec<u8>), SpawnError> 
 /// are closed. Handlers go back to the default action. Returns the entry
 /// point and stack pointer to return to user mode with; on an error the
 /// old program carries on unchanged.
-pub fn exec_current(path: &str, args: &[&[u8]]) -> Result<(u64, u64), SpawnError> {
+pub fn exec_current(path: &str, args: &[&[u8]], env: &[&[u8]]) -> Result<(u64, u64), SpawnError> {
     let process = current_process().expect("exec from a kernel thread");
     let cwd = process.cwd.lock().clone();
     let (name, data) = read_program(&cwd, path)?;
-    let image = exec::load(&data, args).map_err(SpawnError::Load)?;
+    let image = exec::load(&data, args, env).map_err(SpawnError::Load)?;
     drop(data);
     let fpu = FpuState::new();
     // The new program starts with this thread alone.
@@ -633,7 +669,7 @@ fn doom(s: &mut Scheduler, pid: Pid) {
     if let Some(t) = s.tasks.get_mut(&pid) {
         if !t.doomed {
             t.doomed = true;
-            post_locked(s, pid, signal::SIGKILL);
+            post_locked(s, pid, signal::SIGKILL, signal::Info { code: signal::SI_KERNEL, ..Default::default() });
         }
     }
 }
@@ -729,7 +765,12 @@ fn end_process(s: &mut SchedGuard, tgid: Pid, status: ExitStatus) {
     let (parent, reaped) = (leader.parent, leader.state == State::Zombie && !s.zombies.contains(&tgid));
     match parent {
         Some(parent) => {
-            post_to_process(s, parent, signal::SIGCHLD);
+            let (code, value) = match status {
+                ExitStatus::Exited(code) => (signal::CLD_EXITED, code),
+                ExitStatus::Killed(sig) => (signal::CLD_KILLED, sig as i32),
+            };
+            let info = signal::Info { code, pid: tgid as u32, status: value, addr: 0 };
+            post_to_process(s, parent, signal::SIGCHLD, info);
             CHILD_EXITED.wake_all_locked(s);
         }
         // Nobody will collect it. A leader already reaped (its thread ended
@@ -748,19 +789,50 @@ pub enum WaitError {
     Interrupted,
 }
 
-/// Wait for child `pid` to end and return how it did.
-pub fn wait(pid: Pid) -> Result<ExitStatus, WaitError> {
+/// Which children `wait` collects.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WaitFor {
+    Child(Pid),
+    Any,
+    /// Any child in this process group (0: the caller's own).
+    Group(Pid),
+}
+
+/// Collect a child of `which` once it has ended, and return how it did.
+/// With `block` false, returns None at once if none has.
+pub fn wait(which: WaitFor, block: bool) -> Result<Option<(Pid, ExitStatus)>, WaitError> {
     let mut s = SCHED.lock();
     loop {
         let me = s.current().tgid;
-        let t = s.tasks.get(&pid).ok_or(WaitError::NotChild)?;
-        if t.parent != Some(me) {
-            return Err(WaitError::NotChild);
-        }
-        if t.collectable() {
-            let status = t.exit;
+        let ended = match which {
+            WaitFor::Child(pid) => {
+                let t = s.tasks.get(&pid).filter(|t| t.parent == Some(me)).ok_or(WaitError::NotChild)?;
+                t.collectable().then_some(pid)
+            }
+            WaitFor::Any | WaitFor::Group(_) => {
+                let group = match which {
+                    WaitFor::Group(0) => Some(s.current().pgid()),
+                    WaitFor::Group(g) => Some(g),
+                    _ => None,
+                };
+                let mut children = s
+                    .tasks
+                    .values()
+                    .filter(|t| t.parent == Some(me) && group.map_or(true, |g| t.pgid() == g))
+                    .peekable();
+                if children.peek().is_none() {
+                    return Err(WaitError::NotChild);
+                }
+                children.find(|t| t.collectable()).map(|t| t.pid)
+            }
+        };
+        if let Some(pid) = ended {
+            let status = s.tasks[&pid].exit;
             collect(&mut s, pid);
-            return Ok(status);
+            return Ok(Some((pid, status)));
+        }
+        if !block {
+            return Ok(None);
         }
         if s.current().signals.deliverable() != 0 {
             return Err(WaitError::Interrupted);
@@ -771,11 +843,7 @@ pub fn wait(pid: Pid) -> Result<ExitStatus, WaitError> {
 
 /// Collect any one ended child without blocking: Some((pid, status)).
 pub fn try_wait_any() -> Option<(Pid, ExitStatus)> {
-    let mut s = SCHED.lock();
-    let me = s.current().tgid;
-    let (pid, status) = s.tasks.values().find(|t| t.parent == Some(me) && t.collectable()).map(|t| (t.pid, t.exit))?;
-    collect(&mut s, pid);
-    Some((pid, status))
+    wait(WaitFor::Any, false).ok().flatten()
 }
 
 // ---------------------------------------------------------------- signals
@@ -798,7 +866,14 @@ pub enum KillTarget {
 /// next time it would return to user mode (see `signal`); a sleeping or
 /// blocked target is woken so that happens soon, unless it blocks or ignores
 /// the signal.
-pub fn kill(target: KillTarget, sig: u8) -> Result<(), KillError> {
+///
+/// `sender` is the process sending it (None: the kernel, as for Ctrl+C);
+/// the handler sees it in `siginfo_t`.
+pub fn kill(target: KillTarget, sig: u8, sender: Option<Pid>) -> Result<(), KillError> {
+    let info = match sender {
+        Some(pid) => signal::Info { code: signal::SI_USER, pid: pid as u32, ..Default::default() },
+        None => signal::Info { code: signal::SI_KERNEL, ..Default::default() },
+    };
     let mut s = SCHED.lock();
     let matches = |t: &Task| match target {
         KillTarget::Process(pid) => t.tgid == pid,
@@ -812,7 +887,7 @@ pub fn kill(target: KillTarget, sig: u8) -> Result<(), KillError> {
     }
     let mut sent = false;
     for tgid in processes.into_iter().filter(|&p| p != 1) {
-        sent |= post_to_process(&mut s, tgid, sig);
+        sent |= post_to_process(&mut s, tgid, sig, info);
     }
     if sent { Ok(()) } else { Err(KillError::NotFound) }
 }
@@ -820,13 +895,13 @@ pub fn kill(target: KillTarget, sig: u8) -> Result<(), KillError> {
 /// Post `sig` to process `tgid`: to one thread that can take it now, or
 /// else the leader (or any thread) to hold it pending. False if the process
 /// has no live thread.
-fn post_to_process(s: &mut Scheduler, tgid: Pid, sig: u8) -> bool {
+fn post_to_process(s: &mut Scheduler, tgid: Pid, sig: u8, info: signal::Info) -> bool {
     let threads = || s.threads(tgid);
     let takes = |t: &&Task| t.signals.blocked() & signal::bit(sig) == 0;
     let to = threads().find(takes).or_else(|| threads().find(|t| t.pid == tgid)).or_else(|| threads().next());
     match to.map(|t| t.pid) {
         Some(pid) => {
-            post_locked(s, pid, sig);
+            post_locked(s, pid, sig, info);
             true
         }
         None => false,
@@ -835,12 +910,12 @@ fn post_to_process(s: &mut Scheduler, tgid: Pid, sig: u8) -> bool {
 
 /// Post `sig` to task `pid` (if it is a live user task), waking it if it
 /// sleeps or blocks and can act on the signal now.
-fn post_locked(s: &mut Scheduler, pid: Pid, sig: u8) {
+fn post_locked(s: &mut Scheduler, pid: Pid, sig: u8, info: signal::Info) {
     let Some(t) = s.tasks.get_mut(&pid) else { return };
     if t.state == State::Zombie || t.process.is_none() {
         return;
     }
-    if !t.signals.post(sig) {
+    if !t.signals.post(sig, info) {
         return;
     }
     match (t.state, t.cpu) {
@@ -887,7 +962,7 @@ pub fn signal_action(sig: u8, new: Option<signal::Action>) -> signal::Action {
 
 /// On the way back to user mode: the next signal to act on, if any. A
 /// signal whose action is to end the process does so here.
-pub fn next_signal() -> Option<(u8, signal::Action, u64)> {
+pub fn next_signal() -> Option<(u8, signal::Action, u64, signal::Info)> {
     let (next, doomed) = {
         let mut s = SCHED.lock();
         let me = s.current();
@@ -905,16 +980,16 @@ pub fn next_signal() -> Option<(u8, signal::Action, u64)> {
         // Another thread is ending the process, or replacing its program.
         signal::Disposition::Terminate(sig) if doomed => exit_thread(ExitStatus::Killed(sig)),
         signal::Disposition::Terminate(sig) => exit_current(ExitStatus::Killed(sig)),
-        signal::Disposition::Handle { sig, action, restore_mask } => Some((sig, action, restore_mask)),
+        signal::Disposition::Handle { sig, action, restore_mask, info } => Some((sig, action, restore_mask, info)),
     }
 }
 
 /// A CPU fault in user mode raised `sig`. If the process has a handler for
 /// it that isn't blocked, post it (the handler runs on the way back to user
 /// mode) and return true; otherwise the caller ends the process.
-pub fn raise_fault(sig: u8) -> bool {
+pub fn raise_fault(sig: u8, info: signal::Info) -> bool {
     with_signals(|s| s.fault_is_caught(sig) && {
-        s.post(sig);
+        s.post(sig, info);
         true
     })
 }
@@ -958,6 +1033,7 @@ fn reap(s: &mut Scheduler) {
         }
         s.zombies.swap_remove(i);
         t.kstack = None; // back to the stack pool
+        t.final_pgid = t.pgid();
         t.process = None; // the last reference: frees every page the process owned
         // A thread other than the leader, or a process nobody will wait for
         // (whose parent has ended; see `end_process`).
@@ -1055,13 +1131,20 @@ pub fn reschedule_ipi() {
     }
 }
 
+/// Wake the sleepers whose time has come, and end timed waits that ran
+/// out. `sleeping` can hold stale entries (a timed wait that ended early);
+/// they go once the task is found doing something else.
 fn wake_sleepers(s: &mut Scheduler, now: u64) {
     let mut i = 0;
     while i < s.sleeping.len() {
         let pid = s.sleeping[i];
-        match s.tasks.get(&pid) {
-            Some(t) if t.state == State::Sleeping && t.wake_at > now => i += 1,
-            Some(t) if t.state == State::Sleeping => {
+        match s.tasks.get_mut(&pid) {
+            Some(t) if t.state == State::Sleeping || (t.state == State::Blocked && t.timed_block) => {
+                if t.wake_at > now {
+                    i += 1;
+                    continue;
+                }
+                t.timed_out = t.state == State::Blocked;
                 s.sleeping.swap_remove(i);
                 s.make_ready(pid);
             }
@@ -1157,6 +1240,13 @@ pub fn idle() -> ! {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Interrupted;
 
+/// Why a wait with a deadline ended without being woken.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cut {
+    Interrupted,
+    TimedOut,
+}
+
 /// Tasks sleeping until some event happens, used like a condition variable:
 /// check the condition with its lock held, then `wait` with that lock's
 /// guard. A `wake_all` from another CPU can't slip in between the check and
@@ -1193,6 +1283,42 @@ impl WaitQueue {
         drop(s);
         if interrupted {
             return Err(Interrupted); // `irq` restores the interrupt state
+        }
+        Ok(lock.lock_with(irq))
+    }
+
+    /// Like `wait_interruptible`, but also gives up at `deadline` (in
+    /// `uptime_ms` time), returning with the lock released.
+    pub fn wait_until<'a, T>(&self, guard: SpinLockGuard<'a, T>, deadline: u64) -> Result<SpinLockGuard<'a, T>, Cut> {
+        let mut s = SCHED.lock();
+        if s.current().signals.deliverable() != 0 {
+            drop(s);
+            return Err(Cut::Interrupted);
+        }
+        if uptime_ms() >= deadline {
+            drop(s);
+            return Err(Cut::TimedOut);
+        }
+        self.enqueue_current(&mut s);
+        let t = s.current();
+        t.wake_at = deadline;
+        t.timed_block = true;
+        t.timed_out = false;
+        let pid = t.pid;
+        s.sleeping.push(pid);
+        let (lock, irq) = guard.release();
+        schedule(&mut s);
+        self.dequeue_current(&mut s);
+        let t = s.current();
+        t.timed_block = false;
+        let timed_out = core::mem::take(&mut t.timed_out);
+        let interrupted = t.signals.deliverable() != 0;
+        drop(s);
+        if interrupted {
+            return Err(Cut::Interrupted);
+        }
+        if timed_out {
+            return Err(Cut::TimedOut);
         }
         Ok(lock.lock_with(irq))
     }

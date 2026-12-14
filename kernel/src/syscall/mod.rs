@@ -5,9 +5,17 @@
 //!
 //! Processes and time (process.rs):
 //!    0 exit(code)                          6 uptime_ms()
-//!    3 getpid()                            7 spawn(path, len, argv, argc) -> pid
-//!    4 sleep_ms(ms)                        8 wait(pid, code: *mut i64)
+//!    3 getpid()                            4 sleep_ms(ms)
 //!    5 yield()                            10 sysinfo(buf: *mut [u64; 9])
+//!    7 spawn(path, len, argv, argc, actions, count) -> pid
+//!        with `count` actions (posix_spawn's file actions: close, dup2,
+//!        open, chdir; and setpgid, the signal mask, ignored signals and
+//!        environment strings) applied for the child; see
+//!        `process::apply_actions`. Without them it starts with nothing
+//!        blocked or ignored and an empty environment.
+//!    8 wait(pid, code: *mut i64, flags) -> pid    pid -1: any child, 0:
+//!        any in our process group, -g: any in group g; flags WNOHANG (1):
+//!        0 if none has ended
 //!   11 ps(buf, len) -> bytes              12 try_wait(code: *mut i64) -> pid, or 0
 //!
 //! Memory (memory.rs):
@@ -26,6 +34,8 @@
 //!   25 chdir(path, len)                   26 getcwd(buf, len) -> bytes
 //!   27 dup(fd, flags) -> fd               28 dup2(fd, new_fd) -> new_fd
 //!   29 pipe(fds: *mut [u64; 2], flags)    (read end, write end)
+//!   47 poll(fds: *mut [pollfd], n, timeout_ms) -> ready entries
+//!        Linux's pollfd and POLL* bits; timeout -1: none, 0: don't wait
 //!
 //! Descriptors opened with O_CLOEXEC (open, pipe, dup) aren't passed on to
 //! spawned children; dup2 always makes an inheritable one.
@@ -40,7 +50,8 @@
 //!   40 sigsuspend(mask) -> EINTR, once a signal has been handled
 //!
 //! Programs (process.rs):
-//!   36 exec(path, len, argv, argc)       replaces the program; no return
+//!   36 exec(path, len, argv, argc, envp, envc)   replaces the program; no
+//!        return. envp: envc (pointer, length) pairs, NAME=value
 //!
 //! Threads (process.rs). A process is known by its first thread's id:
 //!    0 exit(code)                         ends the process, every thread
@@ -51,8 +62,9 @@
 //!   42 thread_exit(code)                  ends this thread; the process ends
 //!                                         with its last thread
 //!   43 gettid()                           44 set_fs_base(addr)
-//!   45 futex_wait(addr: *u32, expected)   sleeps while *addr == expected;
-//!                                         EAGAIN if it doesn't, EINTR
+//!   45 futex_wait(addr: *u32, expected, timeout_ms)
+//!        sleeps while *addr == expected, for at most timeout_ms (0: no
+//!        limit); EAGAIN if it doesn't hold, EINTR, ETIMEDOUT
 //!   46 futex_wake(addr: *u32, n) -> how many of its sleepers were woken
 //!        (futex.rs; the thread_create exit word is woken this way too)
 //!
@@ -114,6 +126,7 @@ pub const ENOSPC: Errno = Errno(28);
 pub const ENAMETOOLONG: Errno = Errno(36);
 pub const ENOSYS: Errno = Errno(38);
 pub const ENOTEMPTY: Errno = Errno(39);
+pub const ETIMEDOUT: Errno = Errno(110);
 
 impl From<FsError> for Errno {
     fn from(e: FsError) -> Errno {
@@ -298,7 +311,7 @@ extern "C" fn syscall_dispatch(f: &mut SyscallFrame) -> bool {
 }
 
 fn call(f: &mut SyscallFrame) -> SysResult {
-    let (a0, a1, a2, a3, a4) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8);
+    let (a0, a1, a2, a3, a4, a5) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
     match f.rax {
         0 => task::exit_current(ExitStatus::Exited(a0 as i32)),
         1 => file::write(a0, a1, a2),
@@ -313,8 +326,8 @@ fn call(f: &mut SyscallFrame) -> SysResult {
             Ok(0)
         }
         6 => Ok(task::uptime_ms()),
-        7 => process::spawn(a0, a1, a2, a3),
-        8 => process::wait(a0, a1),
+        7 => process::spawn(a0, a1, a2, a3, a4, a5),
+        8 => process::wait(a0, a1, a2),
         10 => process::sysinfo(a0),
         11 => process::ps(a0, a1),
         12 => process::try_wait(a0),
@@ -341,7 +354,7 @@ fn call(f: &mut SyscallFrame) -> SysResult {
         33 => process::time_ms(),
         34 => file::rename(a0, a1, a2, a3),
         35 => file::statfs(a0, a1, a2),
-        36 => process::exec(f, a0, a1, a2, a3),
+        36 => process::exec(f, a0, a1, a2, a3, a4, a5),
         37 => signal::sigaction(a0, a1, a2),
         38 => signal::sigprocmask(a0, a1, a2),
         40 => signal::sigsuspend(a0),
@@ -349,7 +362,8 @@ fn call(f: &mut SyscallFrame) -> SysResult {
         42 => task::exit_thread(ExitStatus::Exited(a0 as i32)),
         43 => Ok(task::current_tid()),
         44 => process::set_fs_base(a0),
-        45 => futex::wait(a0, a1),
+        45 => futex::wait(a0, a1, a2),
+        47 => file::poll(a0, a1, a2),
         46 => futex::wake_syscall(a0, a1),
         _ => Err(ENOSYS),
     }

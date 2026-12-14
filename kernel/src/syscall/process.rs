@@ -2,12 +2,13 @@
 //! information.
 
 use super::{check_user, copy_from_user, copy_out, copy_to_user, user_bytes, user_path, Errno, SysResult, SyscallFrame};
-use super::{E2BIG, EAGAIN, ECHILD, EFAULT, EINTR, EINVAL, ENOMEM, EPERM, ESRCH};
+use super::{E2BIG, EAGAIN, ECHILD, EFAULT, EINTR, EINVAL, ENOMEM, ENOTDIR, EPERM, ESRCH};
+use crate::fs::{self, Kind};
 use crate::mm::vmm::USER_END;
 use crate::arch::smp;
 use crate::drivers::{keyboard, rtc};
 use crate::mm::pmm;
-use crate::task::{self, exec, signal, Inherit, KillError, KillTarget, SpawnError, ThreadError, WaitError};
+use crate::task::{self, exec, signal, Inherit, KillError, KillTarget, SpawnError, ThreadError, WaitError, WaitFor};
 use core::sync::atomic::Ordering;
 use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt::Write;
@@ -23,19 +24,18 @@ impl From<SpawnError> for Errno {
 }
 
 /// Start the program at `path` (a bare name means /bin/name) with `argc`
-/// arguments; it inherits our file descriptors and working directory.
-pub fn spawn(path: u64, path_len: u64, argv: u64, argc: u64) -> SysResult {
+/// arguments; it inherits our file descriptors and working directory, as
+/// changed by `count` file actions at `actions` (see `apply_actions`).
+pub fn spawn(path: u64, path_len: u64, argv: u64, argc: u64, actions: u64, count: u64) -> SysResult {
     let path = user_path(path, path_len)?;
     let args = user_args(argv, argc)?;
     let args: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
 
     let me = task::current_process().ok_or(EFAULT)?;
-    let inherit = Inherit {
-        files: me.files.lock().for_child(),
-        cwd: me.cwd.lock().clone(),
-        pgid: me.pgid.load(Ordering::Relaxed),
-    };
+    let mut inherit = Inherit::new(me.files.lock().copy_all(), me.cwd.lock().clone(), me.pgid.load(Ordering::Relaxed));
     drop(me);
+    apply_actions(&mut inherit, actions, count)?;
+    drop(inherit.files.take_close_on_spawn());
     match task::spawn_program(&path, &args, Some(task::current_pid()), inherit) {
         Ok(pid) => Ok(pid),
         Err(e @ SpawnError::Load(why)) => {
@@ -46,10 +46,77 @@ pub fn spawn(path: u64, path_len: u64, argv: u64, argc: u64) -> SysResult {
     }
 }
 
+/// Spawn file actions, posix_spawn's: records of five u64s, (kind, fd,
+/// arg, path, path_len), applied in order to what the child inherits.
+const ACTION_CLOSE: u64 = 1; // close fd (not an error if it isn't open)
+const ACTION_DUP2: u64 = 2; // fd = dup2(arg); arg == fd clears close-on-spawn
+const ACTION_OPEN: u64 = 3; // fd = open(path, flags: arg)
+const ACTION_CHDIR: u64 = 4; // chdir(path)
+const ACTION_SETPGID: u64 = 5; // process group arg (0: a new one, the child's pid)
+const ACTION_SIGMASK: u64 = 6; // start with signal mask arg (default: nothing blocked)
+const ACTION_SIGIGNORE: u64 = 7; // start ignoring the signals in arg (default: none)
+const ACTION_ENV: u64 = 8; // add path (NAME=value) to the environment (default: empty)
+const ACTION_BYTES: usize = 40;
+const MAX_ACTIONS: u64 = 64 + exec::MAX_ENV as u64;
+
+fn apply_actions(inherit: &mut Inherit, actions: u64, count: u64) -> Result<(), Errno> {
+    if count == 0 {
+        return Ok(());
+    }
+    if count > MAX_ACTIONS {
+        return Err(E2BIG);
+    }
+    let mut raw = vec![0u8; count as usize * ACTION_BYTES];
+    copy_from_user(&mut raw, actions)?;
+    for record in raw.chunks_exact(ACTION_BYTES) {
+        let word = |i: usize| u64::from_le_bytes(record[i * 8..i * 8 + 8].try_into().unwrap());
+        let (kind, fd, arg) = (word(0), word(1), word(2));
+        let path = || user_path(word(3), word(4));
+        // Files replaced or closed here are the parent's too, so dropping
+        // them closes nothing; no locks are held anyway.
+        match kind {
+            ACTION_CLOSE => drop(inherit.files.close(fd)),
+            ACTION_DUP2 if fd == arg => inherit.files.set_close_on_spawn(fd, false)?,
+            ACTION_DUP2 => {
+                let file = inherit.files.get(arg)?;
+                drop(inherit.files.insert_at(fd, file)?);
+            }
+            ACTION_OPEN => {
+                let file = fs::open(&inherit.cwd, &path()?, arg)?;
+                drop(inherit.files.insert_at(fd, file)?);
+                inherit.files.set_close_on_spawn(fd, arg & fs::flags::CLOSE_ON_SPAWN != 0)?;
+            }
+            ACTION_CHDIR => {
+                let target = fs::canonical(&inherit.cwd, &path()?)?;
+                if fs::lookup("/", &target)?.kind() != Kind::Dir {
+                    return Err(ENOTDIR);
+                }
+                inherit.cwd = target;
+            }
+            ACTION_SETPGID => inherit.pgid = arg,
+            ACTION_SIGMASK => inherit.blocked = arg,
+            ACTION_SIGIGNORE if arg >> signal::MAX != 0 => return Err(EINVAL),
+            ACTION_SIGIGNORE => inherit.ignored = arg,
+            ACTION_ENV => inherit.env.push(user_bytes(word(3), word(4), exec::MAX_ENV_BYTES, E2BIG)?),
+            _ => return Err(EINVAL),
+        }
+    }
+    Ok(())
+}
+
 /// `argc` (pointer, length) pairs at `argv`, copied in.
 fn user_args(argv: u64, argc: u64) -> Result<Vec<Vec<u8>>, Errno> {
-    if argc > exec::MAX_ARGS as u64 {
+    user_strings(argv, argc, exec::MAX_ARGS)
+}
+
+/// `count` (pointer, length) pairs at `at`, at most `max` of them.
+fn user_strings(at: u64, count: u64, max: usize) -> Result<Vec<Vec<u8>>, Errno> {
+    let (argv, argc) = (at, count);
+    if argc > max as u64 {
         return Err(E2BIG);
+    }
+    if argc == 0 {
+        return Ok(Vec::new());
     }
     let mut pairs = vec![0u8; argc as usize * 16];
     copy_from_user(&mut pairs, argv)?;
@@ -65,11 +132,16 @@ fn user_args(argv: u64, argc: u64) -> Result<Vec<Vec<u8>>, Errno> {
 /// Replace our program with the one at `path` (resolved like `spawn`'s).
 /// On success the system call "returns" into the new program's entry point,
 /// with every register zeroed; on failure the old program gets the error.
-pub fn exec(f: &mut SyscallFrame, path: u64, path_len: u64, argv: u64, argc: u64) -> SysResult {
+///
+/// The new program's environment is `envc` (pointer, length) pairs at
+/// `envp`, NAME=value strings.
+pub fn exec(f: &mut SyscallFrame, path: u64, path_len: u64, argv: u64, argc: u64, envp: u64, envc: u64) -> SysResult {
     let path = user_path(path, path_len)?;
     let args = user_args(argv, argc)?;
     let args: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
-    let (entry, stack) = match task::exec_current(&path, &args) {
+    let env = user_strings(envp, envc, exec::MAX_ENV)?;
+    let env: Vec<&[u8]> = env.iter().map(|a| a.as_slice()).collect();
+    let (entry, stack) = match task::exec_current(&path, &args, &env) {
         Ok(start) => start,
         Err(e @ SpawnError::Load(why)) => {
             kprintln!("\x1b[91m[kernel] cannot exec {}: {}\x1b[0m", path, why);
@@ -106,15 +178,35 @@ pub fn set_fs_base(addr: u64) -> SysResult {
     Ok(0)
 }
 
-pub fn wait(pid: u64, code_ptr: u64) -> SysResult {
+/// For `wait`: return 0 instead of blocking.
+const WNOHANG: u64 = 1;
+
+/// Collect child `pid` once it ends (-1: any child, 0: any in our process
+/// group, -g: any in group g); returns its pid, or 0 with WNOHANG if none
+/// has ended yet.
+pub fn wait(pid: u64, code_ptr: u64, flags: u64) -> SysResult {
+    if flags & !WNOHANG != 0 {
+        return Err(EINVAL);
+    }
+    let which = match pid as i64 {
+        -1 => WaitFor::Any,
+        0 => WaitFor::Group(0),
+        p if p < 0 => WaitFor::Group(p.unsigned_abs()),
+        p => WaitFor::Child(p as u64),
+    };
     // Check first: once the child is collected its exit code can't be put back.
     check_user(code_ptr, 8, true)?;
-    let status = task::wait(pid).map_err(|e| match e {
+    let ended = task::wait(which, flags & WNOHANG == 0).map_err(|e| match e {
         WaitError::NotChild => ECHILD,
         WaitError::Interrupted => EINTR,
     })?;
-    copy_to_user(code_ptr, &status.encode().to_le_bytes())?;
-    Ok(0)
+    match ended {
+        Some((pid, status)) => {
+            copy_to_user(code_ptr, &status.encode().to_le_bytes())?;
+            Ok(pid)
+        }
+        None => Ok(0),
+    }
 }
 
 pub fn try_wait(code_ptr: u64) -> SysResult {
@@ -178,7 +270,7 @@ pub fn kill(pid: u64, sig: u64) -> SysResult {
         p if p < 0 => KillTarget::Group(p.unsigned_abs()),
         p => KillTarget::Process(p as u64),
     };
-    task::kill(target, sig as u8).map_err(kill_errno)?;
+    task::kill(target, sig as u8, Some(task::current_pid())).map_err(kill_errno)?;
     Ok(0)
 }
 

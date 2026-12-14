@@ -258,6 +258,31 @@ fn futexes(t: &mut Suite) {
 
     let r = run_child(&["futex-eintr"]);
     check!(t, "a signal interrupts futex_wait with EINTR", r == exited(0), "{:?}", r);
+
+    // Timeouts: one that runs out, and one a wake beats.
+    static TIMED: AtomicU32 = AtomicU32::new(0);
+    let start = ulib::uptime_ms();
+    let r = ulib::sync::wait_timeout(&TIMED, 0, 30);
+    let took = ulib::uptime_ms() - start;
+    check!(t, "futex_wait times out with ETIMEDOUT", r == Err(Errno::ETIMEDOUT) && (30..500).contains(&took), "{:?} after {} ms", r, took);
+    let waker = thread::spawn(|| {
+        ulib::sleep_ms(20);
+        TIMED.store(1, Ordering::Release);
+        wake(&TIMED, 1);
+    });
+    let start = ulib::uptime_ms();
+    let mut r = Ok(());
+    while TIMED.load(Ordering::Acquire) == 0 && r.is_ok() {
+        r = ulib::sync::wait_timeout(&TIMED, 0, 5000);
+    }
+    let took = ulib::uptime_ms() - start;
+    if let Ok(h) = waker {
+        h.join();
+    }
+    check!(t, "a wake ends a timed futex_wait early", r.is_ok() && took < 2000, "{:?} after {} ms", r, took);
+    // A sleeper woken early must not be woken again by its old deadline.
+    let r = wait(&TIMED, 0);
+    check!(t, "an untimed wait after a timed one", r == Err(Errno::EAGAIN), "{:?}", r);
 }
 
 /// Exit code 0 if a signal cuts a futex wait short with EINTR. (Run in a

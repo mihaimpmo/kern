@@ -61,6 +61,47 @@ pub const fn bit(sig: u8) -> u64 {
 /// Signals that can never be blocked or caught.
 const UNCATCHABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
 
+/// Where a signal came from, for the handler's `siginfo_t`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Info {
+    /// `si_code`: SI_USER, SI_KERNEL, CLD_*, SEGV_*, ...
+    pub code: i32,
+    /// The sender (`kill`) or the child (SIGCHLD); 0 if none.
+    pub pid: u32,
+    /// SIGCHLD: the child's exit code, or the signal that killed it.
+    pub status: i32,
+    /// CPU faults: the faulting address.
+    pub addr: u64,
+}
+
+pub const SI_USER: i32 = 0;
+pub const SI_KERNEL: i32 = 0x80;
+pub const CLD_EXITED: i32 = 1;
+pub const CLD_KILLED: i32 = 2;
+pub const SEGV_MAPERR: i32 = 1;
+pub const SEGV_ACCERR: i32 = 2;
+pub const ILL_ILLOPN: i32 = 2;
+pub const FPE_INTDIV: i32 = 1;
+
+impl Info {
+    /// Linux's `siginfo_t` (128 bytes) for `sig`.
+    pub fn to_siginfo(&self, sig: u8) -> [u8; 128] {
+        let mut out = [0u8; 128];
+        out[0..4].copy_from_slice(&(sig as i32).to_le_bytes());
+        out[8..12].copy_from_slice(&self.code.to_le_bytes());
+        match sig {
+            SIGSEGV | SIGBUS | SIGILL | SIGFPE | SIGTRAP if self.code != SI_USER => {
+                out[16..24].copy_from_slice(&self.addr.to_le_bytes());
+            }
+            _ => {
+                out[16..20].copy_from_slice(&self.pid.to_le_bytes()); // si_uid stays 0
+                out[24..28].copy_from_slice(&self.status.to_le_bytes());
+            }
+        }
+        out
+    }
+}
+
 /// What one signal does; the layout of Linux's kernel `sigaction`.
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -94,20 +135,30 @@ pub enum Disposition {
     Terminate(u8),
     /// Run the handler. `restore_mask` is the mask to put back when it
     /// returns; the task's mask has already been set for the handler.
-    Handle { sig: u8, action: Action, restore_mask: u64 },
+    Handle { sig: u8, action: Action, restore_mask: u64, info: Info },
 }
 
 pub struct Signals {
     pending: u64,
     blocked: u64,
     actions: [Action; MAX as usize],
+    /// Where each pending signal came from (the latest sender: standard
+    /// signals don't queue).
+    info: [Info; MAX as usize],
     /// The mask to restore after `sigsuspend` has run a handler.
     pub saved_mask: Option<u64>,
 }
 
 impl Signals {
     pub const fn new() -> Signals {
-        Signals { pending: 0, blocked: 0, actions: [Action { handler: 0, flags: 0, restorer: 0, mask: 0 }; MAX as usize], saved_mask: None }
+        const NO_INFO: Info = Info { code: 0, pid: 0, status: 0, addr: 0 };
+        Signals {
+            pending: 0,
+            blocked: 0,
+            actions: [Action { handler: 0, flags: 0, restorer: 0, mask: 0 }; MAX as usize],
+            info: [NO_INFO; MAX as usize],
+            saved_mask: None,
+        }
     }
 
     fn action(&self, sig: u8) -> &Action {
@@ -145,12 +196,13 @@ impl Signals {
     /// is blocked stays pending: the action may change before it's
     /// unblocked). Returns whether it can be delivered right away, that is,
     /// whether a sleeping task should be woken for it.
-    pub fn post(&mut self, sig: u8) -> bool {
+    pub fn post(&mut self, sig: u8, info: Info) -> bool {
         let b = bit(sig);
         if self.blocked & b == 0 && self.ignored(sig) && b & UNCATCHABLE == 0 {
             return false;
         }
         self.pending |= b;
+        self.info[sig as usize - 1] = info;
         self.deliverable() & b != 0
     }
 
@@ -171,7 +223,20 @@ impl Signals {
     /// What another thread of the same process starts with: the same
     /// actions and mask, nothing pending.
     pub fn for_new_thread(&self) -> Signals {
-        Signals { pending: 0, blocked: self.blocked, actions: self.actions, saved_mask: None }
+        Signals { pending: 0, blocked: self.blocked, actions: self.actions, info: Signals::new().info, saved_mask: None }
+    }
+
+    /// A spawned process's start: `blocked` masked, the catchable signals
+    /// in `ignored` ignored, everything else at the default.
+    pub fn for_spawn(blocked: u64, ignored: u64) -> Signals {
+        let mut s = Signals::new();
+        s.set_blocked(blocked);
+        for sig in 1..=MAX {
+            if ignored & bit(sig) != 0 && catchable(sig) {
+                s.actions[sig as usize - 1].handler = SIG_IGN;
+            }
+        }
+        s
     }
 
     /// A new program can't run the old one's handlers: they go back to the
@@ -221,7 +286,8 @@ impl Signals {
             if action.flags & SA_RESETHAND != 0 {
                 self.actions[sig as usize - 1] = Action::default();
             }
-            return Some(Disposition::Handle { sig, action, restore_mask });
+            let info = self.info[sig as usize - 1];
+            return Some(Disposition::Handle { sig, action, restore_mask, info });
         }
     }
 }

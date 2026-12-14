@@ -37,6 +37,10 @@ impl Ring {
             self.head = next;
         }
     }
+    fn is_empty(&self) -> bool {
+        self.head == self.tail
+    }
+
     fn pop(&mut self) -> Option<u8> {
         if self.head == self.tail {
             return None;
@@ -160,7 +164,7 @@ pub fn handle_interrupt() {
                 if group != 0 {
                     // A job is running in the foreground: interrupt it rather
                     // than give it the key.
-                    let _ = task::kill(KillTarget::Group(group), signal::SIGINT);
+                    let _ = task::kill(KillTarget::Group(group), signal::SIGINT, None);
                     return;
                 }
             }
@@ -183,6 +187,12 @@ fn push_bytes(bytes: &[u8]) {
         }
     }
     READERS.wake_all();
+    crate::fs::poll::changed();
+}
+
+/// Whether a key is waiting to be read.
+pub fn has_input() -> bool {
+    !BUFFER.lock().is_empty()
 }
 
 /// Read up to `out.len()` bytes, blocking until at least one is available

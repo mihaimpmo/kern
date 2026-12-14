@@ -12,7 +12,7 @@ A small monolithic x86-64 kernel written in Rust. It boots on real PCs (UEFI or 
 [ ok ] PS/2 keyboard
 [ ok ] PCI: 7 function(s)
 [ ok ] nvme0n1: NVMe 1b36:0010, 64 MiB
-[ ok ] filesystem: 17 file(s) from the initramfs
+[ ok ] filesystem: 20 file(s) from the initramfs
 [ ok ] nvme0n1: Kern filesystem mounted at /disk
 [ ok ] started init (pid 1)
 
@@ -22,7 +22,7 @@ kern:/> crash
 [kernel] process 3 killed: Page fault at 0x400012 (address 0xffffffff80000000)
 [3] killed by SIGSEGV
 kern:/> ls /bin | wc -l
-15
+20
 ```
 
 ## What it has
@@ -45,14 +45,14 @@ kern:/> ls /bin | wc -l
 | Files | VFS with an in-memory root (`/bin` from an initramfs, `/tmp`, `/dev`), file descriptors, working directory, redirection, rename |
 | Storage | PCI enumeration, NVMe driver, write-through block cache; **KFS**, Kern's own on-disk filesystem, mounted at `/disk` |
 | User memory | Demand-paged regions: `brk`, `mmap`/`munmap`/`mprotect`, 8 MiB stack; `Vec`/`String`/`Box` in user programs |
-| Syscalls | 46: processes (spawn with argv, exec, wait, kill, process groups), threads, signals (sigaction, sigprocmask, sigsuspend), memory (brk, mmap, ...), files (open, read, write, lseek, stat, readdir, mkdir, unlink, rename, chdir, dup2, pipe, statfs, ...), time |
-| Threads | Several threads per process sharing memory, files and handlers, run in parallel on all CPUs; per-thread FS base for thread-local storage; `exit` ends every thread; munmap/mprotect shoot down stale TLB entries on CPUs running the other threads. futexes; `ulib::thread::spawn`/`join` and a futex-based `ulib::sync::Mutex` |
-| Signals | Handlers on the user stack (Linux-style `sigaction`, `sigreturn`), blocking masks, `sigsuspend`, SIGCHLD; `kill`, process groups, Ctrl+C interrupts the foreground job; CPU faults raise SIGSEGV/SIGILL/SIGFPE, which a handler can catch |
-| Pipes | 64 KiB pipes with EOF and EPIPE, close-on-spawn descriptors |
+| Syscalls | 47: processes (spawn with argv, environment and file actions, exec, wait for a child, any child or a process group, kill, process groups), threads, signals (sigaction, sigprocmask, sigsuspend), memory (brk, mmap, ...), files (open, read, write, lseek, stat, readdir, mkdir, unlink, rename, chdir, dup2, pipe, poll, statfs, ...), time |
+| Threads | Several threads per process sharing memory, files and handlers, run in parallel on all CPUs; per-thread FS base for thread-local storage; `exit` ends every thread; munmap/mprotect shoot down stale TLB entries on CPUs running the other threads. futexes with timeouts; `ulib::thread::spawn`/`join` and a futex-based `ulib::sync::Mutex` |
+| Signals | Handlers on the user stack (Linux-style `sigaction`, `sigreturn`) with a `siginfo_t` (sender, child status, fault address), blocking masks, `sigsuspend`, SIGCHLD; `kill`, process groups, Ctrl+C interrupts the foreground job; CPU faults raise SIGSEGV/SIGILL/SIGFPE, which a handler can catch |
+| Pipes | 64 KiB pipes with EOF and EPIPE, close-on-spawn descriptors; `poll` on pipes and the console |
 | Clock | Date and time from the CMOS real-time clock |
 | Drivers | Framebuffer text console (with ANSI colours), PS/2 keyboard, buffered serial port |
-| C programs | musl 1.2.5 ported to Kern: its system-call layer is replaced by a translation onto Kern's calls (`libc/`), so stdio, malloc, files, directories, signals, time and thread-local storage work in C; `chello` and `ctest` are built with it |
-| User space | `ulib` (mini standard library); a shell (`init`) with pipelines, redirection, job control and history; `ls`, `cat`, `echo`, `wc`, `mkdir`, `rm`, `ps`, `kill`, `sleep`, `date`; demo programs |
+| C programs | musl 1.2.5 ported to Kern: its system-call layer is replaced by a translation onto Kern's calls (`libc/`), so stdio, malloc, files, directories, signals, time, thread-local storage, POSIX threads (mutexes, condition variables, semaphores, timed waits), environment variables, `posix_spawn`, `waitpid`, `system()`, `popen()`, `poll`/`select` and `siginfo` work in C; `chello` and `ctest` are built with it |
+| User space | `ulib` (mini standard library); a shell (`init`, also `/bin/sh` for `sh -c`) with pipelines, redirection, job control and history; `ls`, `cat`, `echo`, `wc`, `mkdir`, `rm`, `ps`, `kill`, `sleep`, `date`; demo programs |
 
 ## Project layout
 
@@ -156,7 +156,7 @@ Nothing is written to the internal disk. The kernel does drive NVMe SSDs, but it
 
 **Add a user program:** copy `user/hello`, then add it to `members` in `user/Cargo.toml` and `PROGRAMS` in the Makefile. It ends up in `/bin`, and the shell can run it by name, with arguments (`ulib::args()`).
 
-**Add a C program:** put it in `user/c/NAME.c` and add `NAME` to `C_PROGRAMS` in the Makefile. It is built with `musl/install/bin/musl-gcc -static`. What doesn't work: `fork` (Kern starts programs with `spawn`), sockets, `poll`/`select`, memory-mapped files, `siginfo` in signal handlers. Each Linux call musl makes is translated in `libc/overlay/src/kern/syscall.c`; anything missing there fails with ENOSYS.
+**Add a C program:** put it in `user/c/NAME.c` and add `NAME` to `C_PROGRAMS` in the Makefile. It is built with `musl/install/bin/musl-gcc -static`. Start other programs with `posix_spawn`, `system()` or `popen()`; `fork` doesn't work (Kern starts programs with `spawn`, and has no copy-on-write address spaces to clone). Also missing: sockets, memory-mapped files, sessions (`setsid` gives a new process group), and a `ucontext_t` for handlers (the third argument is Kern's register block). Each Linux call musl makes is translated in `libc/overlay/src/kern/syscall.c`; anything missing there fails with ENOSYS.
 
 **Add a system call:** add a number in `syscall_dispatch` (`kernel/src/syscall/mod.rs`) and a handler in `file.rs`, `process.rs` or `memory.rs` next to it, plus a wrapper in `user/ulib`. Only touch user memory through `copy_from_user` / `copy_to_user`; with SMAP on, anything else faults. Add a check for it to `user/selftest` and run `make test`.
 
@@ -166,7 +166,7 @@ Nothing is written to the internal disk. The kernel does drive NVMe SSDs, but it
 
 ### Suggested next steps, roughly in order
 
-1. **C library, part 2:** POSIX threads (musl's `pthread_create` on Kern's `thread_create`, which `libc/` already maps), `posix_spawn` on Kern's `spawn`, so C programs can start others, and timeouts in Kern's futexes.
+1. **C library, part 3:** port real software (a Lua interpreter, sbase-style utilities), adding what it turns out to need, such as cancelling a thread blocked in a system call; and let the shell set environment variables.
 2. **SMP, part 3:** split the scheduler lock, so the per-CPU queues stop sharing one lock.
 3. **PCI enumeration** through ACPI MCFG; it's the gateway to every modern device.
 4. **Storage, part 2:** interrupt-driven NVMe with several commands in flight, AHCI for SATA disks, partitions (GPT), a journal for KFS, and FAT32 for exchanging files.
@@ -177,5 +177,5 @@ Nothing is written to the internal disk. The kernel does drive NVMe SSDs, but it
 
 - **Monolithic:** drivers run inside the kernel, as in Linux.
 - **Address space:** user space is `0x0`–`0x7fff_ffff_ffff`; the kernel half (`0xffff_8000_...` and up) is shared by all processes and not accessible from ring 3.
-- **Locking:** `SpinLock` disables interrupts while held, so interrupt handlers can't deadlock against the code they interrupted. The scheduler is one spinlock around a shared ready queue, held across the context switch and released by the task that resumes.
+- **Locking:** `SpinLock` disables interrupts while held, so interrupt handlers can't deadlock against the code they interrupted. The scheduler is one spinlock over a ready queue per CPU, held across the context switch and released by the task that resumes.
 - **Process exit:** a process can't free the stack it's running on, so exit marks it a zombie and the scheduler frees its memory on the next switch. The exit status (code, or the signal that killed it) is kept until the parent collects it with `wait`.

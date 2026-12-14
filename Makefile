@@ -69,13 +69,15 @@ $(C_DIR)/%: user/c/%.c $(MUSL)/lib/libc.a
 
 # $(call make_iso,OUTPUT,COMMAND): stage everything in iso_root, run COMMAND
 # (to adjust the staged limine.conf), then write a hybrid BIOS/UEFI ISO.
-# Programs go into /bin of the initramfs, a ustar archive Limine loads.
+# Programs go into /bin of the initramfs, a ustar archive Limine loads;
+# init, the shell, is there as sh too.
 define make_iso
 	rm -rf iso_root $(INITRD)
 	mkdir -p iso_root/boot/limine iso_root/EFI/BOOT $(INITRD)/bin
 	cp $(KERNEL) iso_root/boot/kernel
 	for p in $(PROGRAMS); do cp $(USER_DIR)/$$p $(INITRD)/bin/$$p; done
 	for p in $(C_PROGRAMS); do cp $(C_DIR)/$$p $(INITRD)/bin/$$p; done
+	cp $(USER_DIR)/init $(INITRD)/bin/sh  # the shell, for sh -c (system, popen)
 	tar --format=ustar --owner=0 --group=0 --numeric-owner -cf iso_root/boot/initrd.tar -C $(INITRD) bin
 	cp limine.conf limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin iso_root/boot/limine/
 	cp limine/BOOTX64.EFI limine/BOOTIA32.EFI iso_root/EFI/BOOT/

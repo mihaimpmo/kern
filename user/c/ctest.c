@@ -1,19 +1,34 @@
 /* ctest: checks the C library (musl on Kern's system calls). selftest runs
- * it; the exit code is the number of failed checks. Other modes:
+ * it; the exit code is the number of failed checks. Other modes, which the
+ * checks start as child processes:
  *
  *   ctest exec PROGRAM ARGS...   execv() PROGRAM (it should not return)
+ *   ctest exit N                 exit with code N
+ *   ctest sleep MS               sleep, then exit with code 0
+ *   ctest cwd                    print the working directory
+ *   ctest env NAME               print environment variable NAME
+ *   ctest execenv                execve "ctest env KERN_X" with KERN_X set
+ *   ctest raise SIG              raise signal SIG, then exit with code 0
+ *   ctest mask                   exit with code 1 if SIGUSR2 is blocked
  */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <semaphore.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -184,11 +199,455 @@ static void tls(void)
 	CHECK("errno is per thread storage", (errno = 7, errno == 7));
 }
 
+/* ------------------------------------------------------------- threads */
+
+static void *give_back(void *arg)
+{
+	return (char *)arg + 1;
+}
+
+static pthread_mutex_t counter_lock = PTHREAD_MUTEX_INITIALIZER;
+static long counter;
+
+static void *count_up(void *arg)
+{
+	for (long i = 0; i < (long)arg; i++) {
+		pthread_mutex_lock(&counter_lock);
+		counter++;
+		pthread_mutex_unlock(&counter_lock);
+	}
+	return 0;
+}
+
+/* A one-slot queue between a producer and a consumer. */
+static pthread_mutex_t slot_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t slot_changed = PTHREAD_COND_INITIALIZER;
+static int slot, slot_full;
+#define ITEMS 2000
+
+static void *produce(void *arg)
+{
+	(void)arg;
+	for (int i = 1; i <= ITEMS; i++) {
+		pthread_mutex_lock(&slot_lock);
+		while (slot_full) pthread_cond_wait(&slot_changed, &slot_lock);
+		slot = i;
+		slot_full = 1;
+		pthread_cond_broadcast(&slot_changed);
+		pthread_mutex_unlock(&slot_lock);
+	}
+	return 0;
+}
+
+static void *tls_thread(void *arg)
+{
+	(void)arg;
+	int fresh = tls_value == 42 && tls_zero[0] == 0;
+	tls_value = 1000;
+	tls_zero[0] = 1;
+	errno = 99;
+	return (void *)(long)(fresh && tls_value == 1000 && errno == 99);
+}
+
+static sem_t detached_done;
+static void *detached(void *arg)
+{
+	(void)arg;
+	sem_post(&detached_done);
+	return 0;
+}
+
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static int once_runs;
+static void run_once(void)
+{
+	once_runs++;
+}
+static void *call_once(void *arg)
+{
+	(void)arg;
+	pthread_once(&once, run_once);
+	return 0;
+}
+
+static void threads(void)
+{
+	pthread_t t;
+	void *ret = 0;
+	char base[2];
+	CHECK("pthread_create and join", pthread_create(&t, 0, give_back, base) == 0 && pthread_join(t, &ret) == 0 && ret == base + 1);
+
+	enum { N = 4, EACH = 20000 };
+	pthread_t ts[N];
+	int made = 0;
+	for (int i = 0; i < N; i++) made += pthread_create(&ts[i], 0, count_up, (void *)(long)EACH) == 0;
+	for (int i = 0; i < made; i++) pthread_join(ts[i], 0);
+	CHECK("a mutex keeps 4 threads' counts", made == N && counter == N * EACH);
+
+	pthread_t producer;
+	long sum = 0, expect = (long)ITEMS * (ITEMS + 1) / 2;
+	int ok = pthread_create(&producer, 0, produce, 0) == 0;
+	for (int i = 0; ok && i < ITEMS; i++) {
+		pthread_mutex_lock(&slot_lock);
+		while (!slot_full) pthread_cond_wait(&slot_changed, &slot_lock);
+		sum += slot;
+		slot_full = 0;
+		pthread_cond_broadcast(&slot_changed);
+		pthread_mutex_unlock(&slot_lock);
+	}
+	if (ok) pthread_join(producer, 0);
+	CHECK("condition variables hand over every item", ok && sum == expect);
+
+	struct timespec until;
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_nsec += 50 * 1000000;
+	if (until.tv_nsec >= 1000000000) until.tv_sec++, until.tv_nsec -= 1000000000;
+	long t0 = ms_now(CLOCK_MONOTONIC);
+	pthread_mutex_lock(&slot_lock);
+	int r = pthread_cond_timedwait(&slot_changed, &slot_lock, &until);
+	pthread_mutex_unlock(&slot_lock);
+	long waited = ms_now(CLOCK_MONOTONIC) - t0;
+	CHECK("pthread_cond_timedwait times out", r == ETIMEDOUT && waited >= 40 && waited < 500);
+
+	sem_t sem;
+	sem_init(&sem, 0, 0);
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_nsec += 20 * 1000000;
+	if (until.tv_nsec >= 1000000000) until.tv_sec++, until.tv_nsec -= 1000000000;
+	errno = 0;
+	CHECK("sem_timedwait times out", sem_timedwait(&sem, &until) < 0 && errno == ETIMEDOUT);
+	sem_post(&sem);
+	CHECK("sem_post then sem_wait", sem_wait(&sem) == 0);
+
+	ret = 0;
+	tls_value = 7;
+	CHECK("each thread has its own TLS and errno",
+	      pthread_create(&t, 0, tls_thread, 0) == 0 && pthread_join(t, &ret) == 0 && ret == (void *)1 && tls_value == 7);
+
+	sem_init(&detached_done, 0, 0);
+	pthread_attr_t attr;
+	pthread_attr_init(&attr);
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	CHECK("a detached thread runs", pthread_create(&t, &attr, detached, 0) == 0 && sem_wait(&detached_done) == 0);
+	pthread_attr_destroy(&attr);
+
+	made = 0;
+	for (int i = 0; i < N; i++) made += pthread_create(&ts[i], 0, call_once, 0) == 0;
+	for (int i = 0; i < made; i++) pthread_join(ts[i], 0);
+	CHECK("pthread_once runs once", made == N && once_runs == 1);
+	CHECK("pthread_self and pthread_equal", pthread_equal(pthread_self(), pthread_self()) && !pthread_equal(pthread_self(), ts[0]));
+}
+
+/* ------------------------------------------------------------ processes */
+
+/* Read what's left in `fd` into buf (NUL-terminated). */
+static void read_all(int fd, char *buf, size_t size)
+{
+	size_t got = 0;
+	ssize_t n;
+	while (got + 1 < size && (n = read(fd, buf + got, size - 1 - got)) > 0) got += n;
+	buf[got] = 0;
+}
+
+static int spawned_status(pid_t pid)
+{
+	int status = -1;
+	return waitpid(pid, &status, 0) == pid ? status : -1;
+}
+
+static void spawning(void)
+{
+	pid_t pid = 0;
+	int r = posix_spawn(&pid, "/bin/ctest", 0, 0, (char *[]){"ctest", "exit", "7", 0}, 0);
+	int status = r ? -1 : spawned_status(pid);
+	CHECK("posix_spawn and waitpid", r == 0 && pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 7);
+
+	r = posix_spawn(&pid, "/bin/no-such-program", 0, 0, (char *[]){"x", 0}, 0);
+	CHECK("posix_spawn of a missing program is ENOENT", r == ENOENT);
+
+	/* stdout into a pipe (made close-on-exec, as popen does) */
+	int p[2];
+	char out[256] = "";
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	r = pipe2(p, O_CLOEXEC);
+	posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+	r = r ? r : posix_spawnp(&pid, "echo", &fa, 0, (char *[]){"echo", "through", "a", "pipe", 0}, 0);
+	close(p[1]);
+	if (!r) read_all(p[0], out, sizeof out);
+	close(p[0]);
+	status = r ? -1 : spawned_status(pid);
+	CHECK("posix_spawnp with stdout on a pipe", r == 0 && status == 0 && !strcmp(out, "through a pipe\n"));
+	posix_spawn_file_actions_destroy(&fa);
+
+	/* open and chdir actions; the child prints its working directory */
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_addopen(&fa, 1, "/tmp/spawned.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	posix_spawn_file_actions_addchdir_np(&fa, "/bin");
+	r = posix_spawn(&pid, "/bin/ctest", &fa, 0, (char *[]){"ctest", "cwd", 0}, 0);
+	status = r ? -1 : spawned_status(pid);
+	posix_spawn_file_actions_destroy(&fa);
+	int fd = open("/tmp/spawned.txt", O_RDONLY);
+	out[0] = 0;
+	if (fd >= 0) read_all(fd, out, sizeof out), close(fd);
+	unlink("/tmp/spawned.txt");
+	char cwd[64] = "";
+	CHECK("file actions open a file and change directory",
+	      r == 0 && status == 0 && !strcmp(out, "/bin\n") && getcwd(cwd, sizeof cwd) && !strcmp(cwd, "/"));
+
+	/* closed descriptors stay closed in the child */
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_addclose(&fa, 1);
+	r = posix_spawnp(&pid, "echo", &fa, 0, (char *[]){"echo", "lost", 0}, 0);
+	status = r ? -1 : spawned_status(pid);
+	posix_spawn_file_actions_destroy(&fa);
+	CHECK("a close action leaves stdout closed", r == 0 && WIFEXITED(status));
+
+	r = posix_spawn(&pid, "/bin/ctest", 0, 0, (char *[]){"ctest", "sleep", "100", 0}, 0);
+	int early = r ? -2 : waitpid(pid, &status, WNOHANG);
+	pid_t any = r ? -1 : wait(&status);
+	CHECK("waitpid with WNOHANG, then wait for any child", r == 0 && early == 0 && any == pid && WIFEXITED(status));
+	errno = 0;
+	CHECK("wait without children is ECHILD", wait(&status) < 0 && errno == ECHILD);
+
+	status = system("ctest exit 3");
+	CHECK("system() runs a command through sh", WIFEXITED(status) && WEXITSTATUS(status) == 3);
+	status = system("no-such-command");
+	CHECK("system() of a missing command is 127", WIFEXITED(status) && WEXITSTATUS(status) == 127);
+
+	FILE *f = popen("echo popen | wc -w", "r");
+	char line[64] = "";
+	if (f) fgets(line, sizeof line, f);
+	CHECK("popen reads a pipeline's output", f && strstr(line, "1") && pclose(f) == 0);
+}
+
+/* -------------------------------------------- environment and inheritance */
+
+extern char **environ;
+
+/* Run ctest with `argv` and `envp`, its stdout into `out`; the wait status. */
+static int capture(char *const argv[], char *const envp[], const posix_spawnattr_t *attr, char *out, size_t size)
+{
+	int p[2];
+	pid_t pid;
+	posix_spawn_file_actions_t fa;
+	out[0] = 0;
+	if (pipe2(p, O_CLOEXEC)) return -1;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+	int r = posix_spawn(&pid, "/bin/ctest", &fa, attr, argv, envp);
+	posix_spawn_file_actions_destroy(&fa);
+	close(p[1]);
+	if (!r) read_all(p[0], out, size);
+	close(p[0]);
+	return r ? -1 : spawned_status(pid);
+}
+
+static int run_ctest(char *const argv[], const posix_spawnattr_t *attr)
+{
+	pid_t pid;
+	return posix_spawn(&pid, "/bin/ctest", 0, attr, argv, environ) ? -1 : spawned_status(pid);
+}
+
+static void environment(void)
+{
+	char out[256];
+	CHECK("setenv and getenv", setenv("KERN_VAR", "inherited", 1) == 0 && !strcmp(getenv("KERN_VAR"), "inherited"));
+	int status = capture((char *[]){"ctest", "env", "KERN_VAR", 0}, environ, 0, out, sizeof out);
+	CHECK("posix_spawn passes the environment", status == 0 && !strcmp(out, "inherited\n"));
+	status = capture((char *[]){"ctest", "env", "KERN_VAR", 0}, (char *[]){"A=1", 0}, 0, out, sizeof out);
+	CHECK("a spawned child gets the environment it is given", status == 0 && !strcmp(out, "(unset)\n"));
+	status = capture((char *[]){"ctest", "execenv", 0}, environ, 0, out, sizeof out);
+	CHECK("execve passes the environment", status == 0 && !strcmp(out, "from-exec\n"));
+	unsetenv("KERN_VAR");
+}
+
+static void inheritance(void)
+{
+	char *raise_usr1[] = {"ctest", "raise", "10", 0};
+	posix_spawnattr_t attr;
+	sigset_t set;
+
+	signal(SIGUSR1, SIG_IGN);
+	int status = run_ctest(raise_usr1, 0);
+	CHECK("a spawned child keeps ignoring what its parent ignores", status == 0);
+	posix_spawnattr_init(&attr);
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR1);
+	posix_spawnattr_setsigdefault(&attr, &set);
+	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+	status = run_ctest(raise_usr1, &attr);
+	CHECK("POSIX_SPAWN_SETSIGDEF resets it", WIFSIGNALED(status) && WTERMSIG(status) == SIGUSR1);
+	posix_spawnattr_destroy(&attr);
+	signal(SIGUSR1, on_signal);
+	status = run_ctest(raise_usr1, 0);
+	CHECK("a handled signal starts at the default", WIFSIGNALED(status) && WTERMSIG(status) == SIGUSR1);
+	signal(SIGUSR1, SIG_DFL);
+
+	sigemptyset(&set);
+	sigaddset(&set, SIGUSR2);
+	sigprocmask(SIG_BLOCK, &set, 0);
+	status = run_ctest((char *[]){"ctest", "mask", 0}, 0);
+	posix_spawnattr_init(&attr);
+	sigemptyset(&set);
+	posix_spawnattr_setsigmask(&attr, &set);
+	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+	int unmasked = run_ctest((char *[]){"ctest", "mask", 0}, &attr);
+	posix_spawnattr_destroy(&attr);
+	sigaddset(&set, SIGUSR2);
+	sigprocmask(SIG_UNBLOCK, &set, 0);
+	CHECK("the signal mask is inherited, or set", WIFEXITED(status) && WEXITSTATUS(status) == 1 && unmasked == 0);
+}
+
+static void group_waits(void)
+{
+	posix_spawnattr_t attr;
+	pid_t first = 0, second = 0, third = 0;
+	posix_spawnattr_init(&attr);
+	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
+	posix_spawnattr_setpgroup(&attr, 0);
+	posix_spawn(&first, "/bin/ctest", 0, &attr, (char *[]){"ctest", "exit", "1", 0}, environ);
+	posix_spawnattr_setpgroup(&attr, first);
+	posix_spawn(&second, "/bin/ctest", 0, &attr, (char *[]){"ctest", "sleep", "30", 0}, environ);
+	posix_spawnattr_destroy(&attr);
+	posix_spawn(&third, "/bin/ctest", 0, 0, (char *[]){"ctest", "exit", "3", 0}, environ);
+	int status;
+	pid_t a = waitpid(-first, &status, 0), b = waitpid(-first, &status, 0);
+	errno = 0;
+	pid_t none = waitpid(-first, &status, 0);
+	int none_errno = errno;
+	pid_t mine = waitpid(0, &status, 0);
+	CHECK("waitpid on a process group",
+	      first > 0 && second > 0 && a + b == first + second && a != b && none < 0 && none_errno == ECHILD);
+	CHECK("waitpid(0) waits for our own group", third > 0 && mine == third && WEXITSTATUS(status) == 3);
+}
+
+/* ------------------------------------------------------------- siginfo */
+
+static volatile int info_pid, info_code, info_status;
+static void *volatile info_addr;
+static sigjmp_buf after_fault;
+
+static void on_info(int sig, siginfo_t *si, void *ctx)
+{
+	(void)sig, (void)ctx;
+	info_pid = si->si_pid;
+	info_code = si->si_code;
+	info_status = si->si_status;
+}
+
+static void on_fault(int sig, siginfo_t *si, void *ctx)
+{
+	(void)sig, (void)ctx;
+	info_addr = si->si_addr;
+	info_code = si->si_code;
+	siglongjmp(after_fault, 1);
+}
+
+static void siginfo(void)
+{
+	struct sigaction sa = { .sa_sigaction = on_info, .sa_flags = SA_SIGINFO };
+	sigaction(SIGUSR1, &sa, 0);
+	kill(getpid(), SIGUSR1);
+	CHECK("siginfo says who sent a signal", info_pid == getpid() && info_code == SI_USER);
+	signal(SIGUSR1, SIG_DFL);
+
+	sigaction(SIGCHLD, &sa, 0);
+	pid_t pid = 0;
+	int status = -1;
+	posix_spawn(&pid, "/bin/ctest", 0, 0, (char *[]){"ctest", "exit", "5", 0}, environ);
+	if (pid > 0) waitpid(pid, &status, 0);
+	CHECK("SIGCHLD's siginfo has the child and its status", pid > 0 && info_pid == pid && info_code == CLD_EXITED && info_status == 5);
+	signal(SIGCHLD, SIG_DFL);
+
+	struct sigaction segv = { .sa_sigaction = on_fault, .sa_flags = SA_SIGINFO };
+	sigaction(SIGSEGV, &segv, 0);
+	info_addr = 0;
+	if (!sigsetjmp(after_fault, 1)) *(volatile int *)0x1234 = 1;
+	CHECK("SIGSEGV's siginfo has the faulting address", info_addr == (void *)0x1234 && info_code == SEGV_MAPERR);
+	signal(SIGSEGV, SIG_DFL);
+}
+
+/* ------------------------------------------------------- poll and select */
+
+static int poll_fd;
+static void *write_later(void *arg)
+{
+	(void)arg;
+	usleep(20000);
+	write(poll_fd, "x", 1);
+	return 0;
+}
+
+static void polling(void)
+{
+	int p[2];
+	if (pipe(p)) {
+		CHECK("pipe for poll", 0);
+		return;
+	}
+	struct pollfd fds[2] = {{.fd = p[0], .events = POLLIN}, {.fd = p[1], .events = POLLOUT}};
+	CHECK("poll: an empty pipe is writable, not readable", poll(fds, 2, 0) == 1 && fds[0].revents == 0 && fds[1].revents == POLLOUT);
+
+	long t0 = ms_now(CLOCK_MONOTONIC);
+	int r = poll(fds, 1, 30);
+	long waited = ms_now(CLOCK_MONOTONIC) - t0;
+	CHECK("poll times out", r == 0 && waited >= 30 && waited < 500);
+
+	pthread_t writer;
+	poll_fd = p[1];
+	t0 = ms_now(CLOCK_MONOTONIC);
+	int made = pthread_create(&writer, 0, write_later, 0) == 0;
+	r = poll(fds, 1, 5000);
+	waited = ms_now(CLOCK_MONOTONIC) - t0;
+	if (made) pthread_join(writer, 0);
+	CHECK("poll wakes when data arrives", made && r == 1 && fds[0].revents & POLLIN && waited < 2000);
+
+	fd_set rd;
+	FD_ZERO(&rd);
+	FD_SET(p[0], &rd);
+	struct timeval now = {0, 0};
+	CHECK("select sees a readable pipe", select(p[0] + 1, &rd, 0, 0, &now) == 1 && FD_ISSET(p[0], &rd));
+	char c;
+	read(p[0], &c, 1);
+	FD_SET(p[0], &rd);
+	struct timeval short_wait = {0, 20000};
+	CHECK("select times out on an empty pipe", select(p[0] + 1, &rd, 0, 0, &short_wait) == 0 && !FD_ISSET(p[0], &rd));
+
+	close(p[1]);
+	CHECK("poll reports a closed write end", poll(fds, 1, 0) == 1 && fds[0].revents & POLLHUP);
+	close(p[0]);
+	struct pollfd bad = {.fd = 50, .events = POLLIN};
+	CHECK("poll on a closed descriptor is POLLNVAL", poll(&bad, 1, 0) == 1 && bad.revents == POLLNVAL);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc >= 3 && !strcmp(argv[1], "exec")) {
 		execv(argv[2], argv + 2);
 		return 100 + errno;
+	}
+	if (argc == 3 && !strcmp(argv[1], "exit")) return atoi(argv[2]);
+	if (argc == 3 && !strcmp(argv[1], "sleep")) return usleep(atoi(argv[2]) * 1000);
+	if (argc == 3 && !strcmp(argv[1], "env")) {
+		const char *v = getenv(argv[2]);
+		puts(v ? v : "(unset)");
+		return 0;
+	}
+	if (argc == 2 && !strcmp(argv[1], "execenv")) {
+		execve("/bin/ctest", (char *[]){"ctest", "env", "KERN_X", 0}, (char *[]){"KERN_X=from-exec", 0});
+		return 100;
+	}
+	if (argc == 3 && !strcmp(argv[1], "raise")) return raise(atoi(argv[2])) ? 2 : 0;
+	if (argc == 2 && !strcmp(argv[1], "mask")) {
+		sigset_t set;
+		sigprocmask(SIG_BLOCK, 0, &set);
+		return sigismember(&set, SIGUSR2);
+	}
+	if (argc == 2 && !strcmp(argv[1], "cwd")) {
+		char cwd[256];
+		puts(getcwd(cwd, sizeof cwd) ? cwd : "?");
+		return 0;
 	}
 	formatting();
 	memory();
@@ -196,6 +655,13 @@ int main(int argc, char **argv)
 	process();
 	timing();
 	tls();
+	threads();
+	spawning();
+	environment();
+	inheritance();
+	group_waits();
+	siginfo();
+	polling();
 	printf("  c: %d checks, %d failed\n", run, failed);
 	return failed;
 }

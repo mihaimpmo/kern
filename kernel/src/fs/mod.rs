@@ -13,6 +13,7 @@ pub mod dev;
 pub mod initramfs;
 pub mod kfs;
 pub mod pipe;
+pub mod poll;
 pub mod tmpfs;
 
 use crate::sync::{Mutex, SpinLock};
@@ -93,6 +94,13 @@ pub trait Inode: Any + Send + Sync {
 
     fn size(&self) -> u64 {
         0
+    }
+
+    /// Which of `poll::POLLIN` (a read wouldn't block), `POLLOUT` (a write
+    /// wouldn't), `POLLHUP` and `POLLERR` hold now. Files that can block
+    /// must call `poll::changed()` whenever this may change.
+    fn poll(&self) -> u16 {
+        poll::POLLIN | poll::POLLOUT
     }
 
     /// Read at `offset`. Devices may block until data arrives.
@@ -412,18 +420,27 @@ impl FdTable {
         FdTable { slots: alloc::vec![slot(), slot(), slot()] }
     }
 
-    /// The descriptors a spawned child starts with: the same open files,
-    /// minus those marked close-on-spawn.
-    pub fn for_child(&self) -> FdTable {
+    /// Every descriptor, close-on-spawn ones included (with the flag): the
+    /// start of a child's table that spawn file actions edit before
+    /// `take_close_on_spawn` drops the ones still marked.
+    pub fn copy_all(&self) -> FdTable {
         let slots = self
             .slots
             .iter()
-            .map(|s| match s {
-                Some(s) if !s.close_on_spawn => Some(Slot { file: s.file.clone(), close_on_spawn: false }),
-                _ => None,
-            })
+            .map(|s| s.as_ref().map(|s| Slot { file: s.file.clone(), close_on_spawn: s.close_on_spawn }))
             .collect();
         FdTable { slots }
+    }
+
+    /// Mark `fd` close-on-spawn, or not.
+    pub fn set_close_on_spawn(&mut self, fd: u64, on: bool) -> Result<()> {
+        match self.slots.get_mut(fd as usize) {
+            Some(Some(slot)) => {
+                slot.close_on_spawn = on;
+                Ok(())
+            }
+            _ => Err(FsError::BadFd),
+        }
     }
 
     pub fn get(&self, fd: u64) -> Result<Arc<OpenFile>> {

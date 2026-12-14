@@ -146,6 +146,9 @@ pub struct Frame {
     pub _pad: [u64; 2],
     /// x87/SSE registers, `fxsave` layout.
     pub fpu: [u8; 512],
+    /// Linux's `siginfo_t`: signal, code, and the sender's pid (bytes
+    /// 16..20) or the faulting address (16..24).
+    pub info: [u8; 128],
 }
 
 /// What a signal does.
@@ -155,7 +158,8 @@ pub enum Handler {
     Ignore,
     /// Called with the signal number.
     Call(extern "C" fn(i32)),
-    /// Called with the signal number, 0, and the interrupted registers.
+    /// Called with the signal number, a pointer to the frame's `info`
+    /// (`siginfo_t`), and the interrupted registers.
     WithRegs(extern "C" fn(i32, usize, *mut Regs)),
 }
 

@@ -9,6 +9,12 @@
 //! Each pipeline runs as its own process group. While it runs in the
 //! foreground the console sends Ctrl+C to that group (SIGINT); at the
 //! prompt, Ctrl+C just abandons the line.
+//!
+//! The same program is also /bin/sh: `sh -c 'line'` runs one line and exits
+//! with the status of its last command (128 + signal if it was killed),
+//! which is how C's `system()` and `popen()` run commands. There the
+//! commands stay in the caller's process group, and the console's
+//! foreground group is left alone.
 
 #![no_std]
 #![no_main]
@@ -43,6 +49,18 @@ const CTRL_C: u8 = 3;
 
 #[no_mangle]
 fn main() -> i32 {
+    let args: Vec<&str> = ulib::args().collect();
+    if args.get(1) == Some(&"-c") {
+        // The line is one argument (from C), or, typed at this shell, which
+        // has no quoting, the rest of the words.
+        return match args.len() {
+            0..=2 => {
+                println!("sh: -c needs a command");
+                2
+            }
+            _ => run_line(&args[2..].join(" ")),
+        };
+    }
     println!("\x1b[96mWelcome to Kern.\x1b[0m Type 'help' for commands.\n");
     let mut history: Vec<String> = Vec::new();
     loop {
@@ -55,12 +73,26 @@ fn main() -> i32 {
             history.push(String::from(line));
         }
         match parse(line) {
-            Ok(Some(pipeline)) => run(&pipeline, &history),
+            Ok(Some(pipeline)) => {
+                run(&pipeline, &history, true);
+            }
             Ok(None) => {}
             Err(why) => println!("syntax error: {}", why),
         }
         while let Some((pid, status)) = ulib::try_wait() {
             println!("[{}] done ({})", pid, status);
+        }
+    }
+}
+
+/// `sh -c line`: the exit code for how the line's last command ended.
+fn run_line(line: &str) -> i32 {
+    match parse(line) {
+        Ok(Some(pipeline)) => run(&pipeline, &[], false),
+        Ok(None) => 0,
+        Err(why) => {
+            println!("sh: syntax error: {}", why);
+            2
         }
     }
 }
@@ -268,29 +300,35 @@ fn open_redirections(p: &Pipeline) -> Result<(Option<Fd>, Option<Fd>), String> {
     Ok((stdin, stdout))
 }
 
-fn run(p: &Pipeline, history: &[String]) {
+/// Run a pipeline; returns the exit code of its last command, as `sh -c`
+/// reports it. With `jobs` (the interactive shell) the pipeline gets a
+/// process group of its own, and the console's Ctrl+C while it runs.
+fn run(p: &Pipeline, history: &[String], jobs: bool) -> i32 {
     let (stdin, stdout) = match open_redirections(p) {
         Ok(fds) => fds,
         Err(why) => {
             println!("{}", why);
-            return;
+            return 1;
         }
     };
-    if p.commands.len() == 1 && is_builtin(p.commands[0][0]) {
+    let code = if p.commands.len() == 1 && is_builtin(p.commands[0][0]) {
         let mut swap = FdSwap::new();
         let ok = stdin.map_or(Ok(()), |fd| swap.point(ulib::STDIN, fd)).and(stdout.map_or(Ok(()), |fd| swap.point(ulib::STDOUT, fd)));
         if ok.is_ok() {
             builtin(&p.commands[0], history);
         }
         drop(swap);
+        if ok.is_ok() { 0 } else { 1 }
     } else if let Some(name) = p.commands.iter().map(|c| c[0]).find(|&w| is_builtin(w)) {
         println!("{}: a builtin can't be part of a pipeline", name);
+        2
     } else {
-        run_programs(p, stdin, stdout);
-    }
+        run_programs(p, stdin, stdout, jobs)
+    };
     for fd in [stdin, stdout].into_iter().flatten() {
         let _ = fs::close(fd);
     }
+    code
 }
 
 fn is_builtin(word: &str) -> bool {
@@ -341,12 +379,14 @@ fn builtin(words: &[&str], history: &[String]) {
     }
 }
 
-/// Start every command of the pipeline, connected by pipes, in one new
-/// process group; then wait for them unless it runs in the background.
-fn run_programs(p: &Pipeline, stdin: Option<Fd>, stdout: Option<Fd>) {
+/// Start every command of the pipeline, connected by pipes (in one new
+/// process group, with `jobs`); then wait for them unless it runs in the
+/// background. Returns the last command's exit code.
+fn run_programs(p: &Pipeline, stdin: Option<Fd>, stdout: Option<Fd>, jobs: bool) -> i32 {
     let mut pids: Vec<Pid> = Vec::new();
     let mut input = stdin; // what the next command reads from
     let mut owned_input = false; // whether `input` is a pipe end we must close
+    let mut not_started = false; // the last command couldn't be started
     let last = p.commands.len() - 1;
     for (i, words) in p.commands.iter().enumerate() {
         let (next_input, output) = if i < last {
@@ -379,32 +419,56 @@ fn run_programs(p: &Pipeline, stdin: Option<Fd>, stdout: Option<Fd>) {
         }
         input = next_input;
         owned_input = next_input.is_some();
+        let mut last_failed = false;
         match spawned {
             Ok(pid) => {
-                let _ = ulib::setpgid(pid, pids.first().copied().unwrap_or(pid));
+                if jobs {
+                    let _ = ulib::setpgid(pid, pids.first().copied().unwrap_or(pid));
+                }
                 pids.push(pid);
             }
-            Err(Errno::ENOENT) => println!("{}: command not found (try 'help' or 'ls /bin')", words[0]),
-            Err(e) => println!("{}: could not start: {}", words[0], e),
+            Err(Errno::ENOENT) => {
+                println!("{}: command not found (try 'help' or 'ls /bin')", words[0]);
+                last_failed = true;
+            }
+            Err(e) => {
+                println!("{}: could not start: {}", words[0], e);
+                last_failed = true;
+            }
+        }
+        if i == last && last_failed {
+            not_started = true;
         }
     }
     if owned_input {
         let _ = fs::close(input.unwrap());
     }
-    let Some(&group) = pids.first() else { return };
+    let Some(&group) = pids.first() else { return 127 };
     if p.background {
-        println!("[{}] started in background", group);
-        return;
+        if jobs {
+            println!("[{}] started in background", group);
+        }
+        return 0;
     }
-    ulib::set_foreground(group);
+    if jobs {
+        ulib::set_foreground(group);
+    }
     let mut last_status = None;
     for &pid in &pids {
         last_status = ulib::wait(pid).ok();
     }
-    ulib::set_foreground(0);
+    if jobs {
+        ulib::set_foreground(0);
+        match last_status {
+            Some(ExitStatus::Exited(0)) | None => {}
+            Some(ExitStatus::Killed(sig)) if sig == ulib::signal::SIGINT => println!("^C"),
+            Some(status) => println!("[{}] {}", pids[pids.len() - 1], status),
+        }
+    }
     match last_status {
-        Some(ExitStatus::Exited(0)) | None => {}
-        Some(ExitStatus::Killed(sig)) if sig == ulib::signal::SIGINT => println!("^C"),
-        Some(status) => println!("[{}] {}", pids[pids.len() - 1], status),
+        _ if not_started => 127,
+        Some(ExitStatus::Exited(code)) => code,
+        Some(ExitStatus::Killed(sig)) => 128 + sig as i32,
+        None => 1,
     }
 }

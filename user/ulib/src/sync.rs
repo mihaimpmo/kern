@@ -16,6 +16,13 @@ pub fn wait(word: &AtomicU32, expected: u32) -> Result<(), Errno> {
     check(unsafe { syscall6(sys::FUTEX_WAIT, addr, expected as u64, 0, 0, 0, 0) }).map(|_| ())
 }
 
+/// Like `wait`, but for at most `ms` milliseconds (ETIMEDOUT); 0 means
+/// no limit.
+pub fn wait_timeout(word: &AtomicU32, expected: u32, ms: u64) -> Result<(), Errno> {
+    let addr = word as *const AtomicU32 as u64;
+    check(unsafe { syscall6(sys::FUTEX_WAIT, addr, expected as u64, ms, 0, 0, 0) }).map(|_| ())
+}
+
 /// Wake up to `n` threads sleeping in `wait` on `word`; returns how many.
 pub fn wake(word: &AtomicU32, n: u32) -> u32 {
     let addr = word as *const AtomicU32 as u64;

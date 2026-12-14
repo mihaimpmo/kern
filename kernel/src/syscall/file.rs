@@ -3,7 +3,7 @@
 //! the descriptor table unlocked, then the file used.
 
 use super::{check_user, copy_from_user, copy_out, copy_to_user, user_path, Errno, SysResult};
-use super::{EFAULT, EINVAL, ENOTDIR, ERANGE};
+use super::{EFAULT, EINTR, EINVAL, ENOTDIR, ERANGE};
 use crate::fs::{self, Kind, OpenFile, MAX_NAME};
 use crate::task::{self, Process};
 use alloc::sync::Arc;
@@ -246,4 +246,81 @@ pub fn statfs(path: u64, len: u64, ptr: u64) -> SysResult {
     }
     copy_to_user(ptr, &out)?;
     Ok(0)
+}
+
+/// Most descriptors one `poll` may watch.
+const MAX_POLL_FDS: u64 = 1024;
+
+/// `poll(fds, n, timeout_ms)`: Linux's, on `n` `struct pollfd { i32 fd;
+/// i16 events; i16 revents; }` at `fds`. Waits until one of the files is
+/// ready for what its entry asks, for at most `timeout_ms` (negative: no
+/// limit; 0: just look), and returns how many entries have `revents` set.
+/// POLLERR, POLLHUP and POLLNVAL (a descriptor that isn't open) are always
+/// reported; entries with a negative fd are skipped.
+pub fn poll(fds: u64, n: u64, timeout_ms: u64) -> SysResult {
+    use fs::poll::{changed_since, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
+    const POLLRDNORM: u16 = 0x40;
+    const POLLWRNORM: u16 = 0x100;
+    if n > MAX_POLL_FDS {
+        return Err(EINVAL);
+    }
+    let mut raw = alloc::vec![0u8; n as usize * 8];
+    if n > 0 {
+        copy_from_user(&mut raw, fds)?;
+        check_user(fds, n * 8, true)?;
+    }
+    // Each entry's file: None for a skipped one, Some(Err) for a bad fd.
+    let files: alloc::vec::Vec<Option<Result<Arc<OpenFile>, ()>>> = {
+        let process = process()?;
+        let table = process.files.lock();
+        raw.chunks_exact(8)
+            .map(|e| {
+                let fd = i32::from_le_bytes(e[..4].try_into().unwrap());
+                (fd >= 0).then(|| table.get(fd as u64).map_err(drop))
+            })
+            .collect()
+    };
+    let timeout = timeout_ms as i64;
+    let deadline = (timeout > 0).then(|| task::uptime_ms().saturating_add(timeout as u64));
+    let mut last_look = timeout == 0;
+    loop {
+        let seen = *fs::poll::CHANGES.lock();
+        let mut ready = 0;
+        for (entry, file) in raw.chunks_exact_mut(8).zip(&files) {
+            let events = u16::from_le_bytes(entry[4..6].try_into().unwrap());
+            let revents = match file {
+                None => 0,
+                Some(Err(())) => POLLNVAL,
+                Some(Ok(file)) => {
+                    let mut now = file.inode.poll();
+                    if now & POLLIN != 0 {
+                        now |= POLLRDNORM;
+                    }
+                    if now & POLLOUT != 0 {
+                        now |= POLLWRNORM;
+                    }
+                    now & (events | POLLERR | POLLHUP)
+                }
+            };
+            entry[6..8].copy_from_slice(&revents.to_le_bytes());
+            ready += (revents != 0) as u64;
+        }
+        if ready > 0 || last_look {
+            copy_to_user(fds, &raw)?;
+            return Ok(ready);
+        }
+        let guard = fs::poll::CHANGES.lock();
+        if changed_since(&guard, seen) {
+            continue;
+        }
+        let woken = match deadline {
+            None => fs::poll::POLLERS.wait_interruptible(guard).map(drop).map_err(|_| task::Cut::Interrupted),
+            Some(at) => fs::poll::POLLERS.wait_until(guard, at).map(drop),
+        };
+        match woken {
+            Ok(()) => {}
+            Err(task::Cut::Interrupted) => return Err(EINTR),
+            Err(task::Cut::TimedOut) => last_look = true,
+        }
+    }
 }

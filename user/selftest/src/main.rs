@@ -273,6 +273,52 @@ fn processes(t: &mut Suite) {
     let r = ulib::try_wait();
     check!(t, "try_wait collects a finished child", r.is_some() && r == pid.ok().map(|p| (p, ExitStatus::Exited(9))), "got {:?}", r);
 
+    let pid = ulib::spawn(NAME, &["spin", "100"]).unwrap_or(0);
+    let early = ulib::wait_nohang(pid);
+    let any = ulib::wait_any();
+    check!(t, "wait with WNOHANG, then for any child", early == Ok(None) && any == Ok((pid, ExitStatus::Exited(0))), "{:?} then {:?}", early, any);
+    let r = ulib::wait_any();
+    check!(t, "wait for any child without children is ECHILD", r == Err(Errno::ECHILD), "got {:?}", r);
+    let mut raw_status = 0u64;
+    let status_ptr = &mut raw_status as *mut u64 as u64;
+    let r = raw(sys::WAIT, 0, status_ptr, 0);
+    let r2 = raw(sys::WAIT, u64::MAX, status_ptr, 2);
+    check!(t, "wait for our group without children is ECHILD; unknown flags EINVAL", r == -Errno::ECHILD.0 && r2 == -Errno::EINVAL.0, "got {} and {}", r, r2);
+
+    // Spawn file actions: the C library's posix_spawn tests use them fully.
+    let bad = [[9u64, 0, 0, 0, 0]];
+    let many = [[1u64, 50, 0, 0, 0]; 321]; // over 64 + 256 (environment strings)
+    let pair = [[NAME.as_ptr() as u64, NAME.len() as u64]];
+    let spawn_raw = |actions: u64, count: u64| unsafe {
+        syscall6(sys::SPAWN, NAME.as_ptr() as u64, NAME.len() as u64, pair.as_ptr() as u64, 1, actions, count)
+    };
+    let r = spawn_raw(bad.as_ptr() as u64, 1);
+    let r2 = spawn_raw(many.as_ptr() as u64, many.len() as u64);
+    let r3 = spawn_raw(BAD_PTR, 1);
+    check!(t, "bad spawn actions are refused", r == -Errno::EINVAL.0 && r2 == -Errno::E2BIG.0 && r3 == -Errno::EFAULT.0, "got {}, {}, {}", r, r2, r3);
+    // dup2 of a descriptor that isn't open fails the spawn.
+    let dup2_bad = [[2u64, 5, 40, 0, 0]];
+    let r = spawn_raw(dup2_bad.as_ptr() as u64, 1);
+    check!(t, "a spawn action on a closed descriptor is EBADF", r == -Errno::EBADF.0, "got {}", r);
+
+    // poll on a pipe: times out while empty, then sees data; a closed fd
+    // is POLLNVAL.
+    if let Ok((r, w)) = fs::pipe(0) {
+        let mut fds = [ulib::PollFd { fd: r as i32, events: ulib::POLLIN, revents: 0 }];
+        let start = ulib::uptime_ms();
+        let empty = ulib::poll(&mut fds, 20);
+        let took = ulib::uptime_ms() - start;
+        let _ = ulib::write(w, b"x");
+        let full = ulib::poll(&mut fds, -1);
+        check!(t, "poll times out, then sees data", empty == Ok(0) && took >= 20 && full == Ok(1) && fds[0].revents == ulib::POLLIN,
+            "{:?} after {} ms, then {:?} {:?}", empty, took, full, fds);
+        let _ = fs::close(r);
+        let _ = fs::close(w);
+        let mut bad = [ulib::PollFd { fd: r as i32, events: ulib::POLLIN, revents: 0 }];
+        let r = ulib::poll(&mut bad, 0);
+        check!(t, "poll on a closed descriptor is POLLNVAL", r == Ok(1) && bad[0].revents == ulib::POLLNVAL, "{:?} {:?}", r, bad);
+    }
+
     // Several children at once, collected in reverse order.
     let mut pids = [0; 16];
     for (i, pid) in pids.iter_mut().enumerate() {
@@ -1079,7 +1125,7 @@ fn fake_sigreturn(frame: &ulib::signal::Frame) -> ! {
 }
 
 fn blank_frame() -> Box<ulib::signal::Frame> {
-    Box::new(ulib::signal::Frame { restorer: 0, sig: 0, regs: Regs::default(), mask: 0, _pad: [0; 2], fpu: [0; 512] })
+    Box::new(ulib::signal::Frame { restorer: 0, sig: 0, regs: Regs::default(), mask: 0, _pad: [0; 2], fpu: [0; 512], info: [0; 128] })
 }
 
 /// Child modes for the exec and handler checks: Some(exit code).

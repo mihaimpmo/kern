@@ -10,9 +10,12 @@
 //!           mask         to restore when the handler returns
 //!           2 words      padding
 //!           fpu          512 bytes, fxsave layout, 16-byte aligned
+//!           siginfo      128 bytes, Linux's siginfo_t: who sent it (kill,
+//!                        a child's exit) or the faulting address
 //!
-//! The handler gets rdi = sig, rsi = 0 (no siginfo yet) and rdx = a pointer
-//! to the saved registers, which it may change. When it returns into the
+//! The handler gets rdi = sig, rsi = a pointer to the siginfo and rdx = a
+//! pointer to the saved registers (Kern's layout, not Linux's ucontext),
+//! which it may change. When it returns into the
 //! restorer, `sigreturn` finds the frame 8 bytes below the stack pointer and
 //! puts everything back. `ulib::signal::Frame` mirrors this layout.
 
@@ -26,7 +29,8 @@ const RED_ZONE: u64 = 128;
 const REGS_AT: usize = 2; // in words
 const MASK_AT: usize = REGS_AT + 18;
 const FPU_AT: usize = 184; // in bytes; (MASK_AT + 3) * 8
-const FRAME_BYTES: usize = FPU_AT + 512;
+const SIGINFO_AT: usize = FPU_AT + 512; // in bytes
+const FRAME_BYTES: usize = SIGINFO_AT + 128;
 
 /// rflags bits a handler (or sigreturn) may set: the arithmetic flags,
 /// TF and DF. Never IOPL, AC, ...
@@ -118,7 +122,7 @@ fn kill_with_segv(why: &str, at: u64) -> ! {
 /// whether `regs` now lead into a handler.
 fn deliver(regs: &mut UserRegs) -> bool {
     // Ends the process for a signal whose action is to.
-    let Some((sig, action, restore_mask)) = task::next_signal() else { return false };
+    let Some((sig, action, restore_mask, info)) = task::next_signal() else { return false };
 
     // A fixed buffer, not the heap: if the process dies below, nothing on
     // this stack is ever dropped.
@@ -127,7 +131,8 @@ fn deliver(regs: &mut UserRegs) -> bool {
     for (i, w) in words.enumerate() {
         frame[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
     }
-    frame[FPU_AT..].copy_from_slice(&FpuState::capture());
+    frame[FPU_AT..SIGINFO_AT].copy_from_slice(&FpuState::capture());
+    frame[SIGINFO_AT..].copy_from_slice(&info.to_siginfo(sig));
 
     // 16-byte aligned plus 8, like a stack right after a call; that puts
     // the FPU area on a 16-byte boundary.
@@ -138,7 +143,7 @@ fn deliver(regs: &mut UserRegs) -> bool {
     regs.rip = action.handler;
     regs.rsp = at;
     regs.rdi = sig as u64;
-    regs.rsi = 0;
+    regs.rsi = at + SIGINFO_AT as u64;
     regs.rdx = at + REGS_AT as u64 * 8;
     regs.rax = 0;
     regs.rflags &= !(FLAG_DF | FLAG_TF); // the ABI wants DF clear on entry
@@ -177,7 +182,7 @@ pub fn sigreturn(f: &mut SyscallFrame) {
     }
     regs.rflags = (regs.rflags & USER_FLAGS) | 0x202;
     task::with_signals(|s| s.set_blocked(word(&frame, MASK_AT)));
-    FpuState::load_user(frame[FPU_AT..].try_into().unwrap());
+    FpuState::load_user(frame[FPU_AT..SIGINFO_AT].try_into().unwrap());
     f.set_regs(&regs);
 }
 

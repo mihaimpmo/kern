@@ -132,6 +132,7 @@ SHELL_STEPS = [
     ("hello 2", r"hello from process \d+ \(2/2\)"),
     ("hello x", r"usage: hello \[count\]"),
     ("chello kern", r'argv\[1\] = "kern"'),     # a C program, on musl
+    ("sh -c echo two words | wc -w", r"^2$"),   # the shell as sh, from the shell
     ("crash", r"killed by SIGSEGV"),
     ("no-such-thing", r"no-such-thing: command not found"),
     ("<up><up>", r"kern:/> crash$"),        # history recall redraws the line
@@ -154,7 +155,7 @@ SHELL_STEPS = [
     ("cat note", r"cat: note: no such file or directory"),
     ("cd nowhere", r"cd: nowhere: no such file or directory"),
     ("echo piped words | cat", r"^piped words$"),
-    ("ls /bin | wc -l", r"^19$"),
+    ("ls /bin | wc -l", r"^20$"),
     ("echo a b c | cat | wc -w", r"^3$"),
     ("date", r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC$"),
     # Ctrl+C interrupts the foreground job (once it has started: a key

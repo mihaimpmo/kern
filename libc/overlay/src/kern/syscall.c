@@ -8,9 +8,14 @@
  *   - paths are passed to Kern as (pointer, length), not NUL-terminated;
  *   - Kern's stat, directory entry and exit status formats are its own;
  *   - some calls have no Kern counterpart and are emulated (writev as
- *     several writes, pread as seek-read-seek, timed futex waits as short
- *     sleeps) or answered with a fixed value (getuid: 0, umask: 022);
- *   - calls Kern can't do at all fail with ENOSYS (fork, sockets, poll).
+ *     several writes, pread as seek-read-seek) or answered with a fixed
+ *     value (getuid: 0, umask: 022);
+ *   - calls Kern can't do at all fail with ENOSYS (fork, sockets);
+ *   - select and pselect are done with poll, and ppoll and pselect set
+ *     their signal mask around the wait, not atomically with it.
+ *
+ * posix_spawn doesn't come through here: src/process/posix_spawn.c calls
+ * Kern's spawn directly.
  *
  * Errors keep Linux's numbers, which are also Kern's. */
 
@@ -20,8 +25,10 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <string.h>
+#include <poll.h>
 #include <time.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -34,22 +41,25 @@
 /* Kern's system call numbers. */
 enum {
 	K_EXIT = 0, K_WRITE = 1, K_READ = 2, K_GETPID = 3, K_SLEEP_MS = 4,
-	K_YIELD = 5, K_UPTIME_MS = 6, K_WAIT = 8, K_SYSINFO = 10, K_TRY_WAIT = 12,
+	K_YIELD = 5, K_UPTIME_MS = 6, K_WAIT = 8, K_SYSINFO = 10,
 	K_BRK = 13, K_MMAP = 14, K_MUNMAP = 15, K_MPROTECT = 16, K_OPEN = 17,
 	K_CLOSE = 18, K_LSEEK = 19, K_STAT = 20, K_FSTAT = 21, K_READDIR = 22,
 	K_MKDIR = 23, K_UNLINK = 24, K_CHDIR = 25, K_GETCWD = 26, K_DUP = 27,
 	K_DUP2 = 28, K_PIPE = 29, K_KILL = 30, K_SETPGID = 31, K_TIME_MS = 33,
 	K_RENAME = 34, K_EXEC = 36, K_SIGACTION = 37, K_SIGPROCMASK = 38,
 	K_SIGSUSPEND = 40, K_THREAD_EXIT = 42, K_GETTID = 43, K_SET_FS_BASE = 44,
-	K_FUTEX_WAIT = 45, K_FUTEX_WAKE = 46,
+	K_FUTEX_WAIT = 45, K_FUTEX_WAKE = 46, K_POLL = 47,
 };
 
 /* Kern's stat kinds. */
 enum { KIND_FILE = 1, KIND_DIR = 2, KIND_DEVICE = 3, KIND_PIPE = 4 };
 
-/* Longest name in a Kern directory entry, and most arguments for exec. */
+/* Longest name in a Kern directory entry, most arguments and environment
+ * strings for exec, and most open descriptors. */
 #define KERN_MAX_NAME 255
 #define KERN_MAX_ARGS 64
+#define KERN_MAX_ENV 256
+#define KERN_MAX_FDS 64
 
 static long kern(long n, long a, long b, long c, long d, long e)
 {
@@ -58,6 +68,17 @@ static long kern(long n, long a, long b, long c, long d, long e)
 	register long r8 __asm__("r8") = e;
 	__asm__ __volatile__ ("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c),
 	                      "r"(r10), "r"(r8) : "rcx", "r11", "memory");
+	return ret;
+}
+
+static long kern6(long n, long a, long b, long c, long d, long e, long f)
+{
+	unsigned long ret;
+	register long r10 __asm__("r10") = d;
+	register long r8 __asm__("r8") = e;
+	register long r9 __asm__("r9") = f;
+	__asm__ __volatile__ ("syscall" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c),
+	                      "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
 	return ret;
 }
 
@@ -243,37 +264,35 @@ static int wait_status(unsigned long raw)
 	return raw >> 32 ? (raw & 0x7f) : (raw & 0xff) << 8;
 }
 
+/* pid as Linux's: a child, -1 any, 0 our group, -g group g. */
 static long do_wait4(long pid, int *status, long options)
 {
 	unsigned long raw;
-	long r;
-	if (pid > 0) {
-		if (options & WNOHANG) return -ENOSYS;
-		r = kern(K_WAIT, pid, (long)&raw, 0, 0, 0);
-		if (r < 0) return r;
-		r = pid;
-	} else if (pid == -1) {
-		/* Kern can only wait for one child, or poll for any. */
-		while (!(r = kern(K_TRY_WAIT, (long)&raw, 0, 0, 0, 0)) && !(options & WNOHANG))
-			kern(K_SLEEP_MS, 1, 0, 0, 0, 0);
-		if (r <= 0) return r;
-	} else {
-		return -ENOSYS;
-	}
-	if (status) *status = wait_status(raw);
+	long r = kern(K_WAIT, pid, (long)&raw, options & WNOHANG ? 1 : 0, 0, 0);
+	if (r > 0 && status) *status = wait_status(raw);
 	return r;
 }
 
-static long do_execve(const char *path, char *const argv[])
+/* A NULL-terminated string list as Kern's (pointer, length) pairs. */
+static long to_pairs(char *const list[], unsigned long (*pairs)[2], long max)
 {
-	unsigned long pairs[KERN_MAX_ARGS][2];
-	long argc = 0;
-	for (; argv[argc]; argc++) {
-		if (argc == KERN_MAX_ARGS) return -E2BIG;
-		pairs[argc][0] = (unsigned long)argv[argc];
-		pairs[argc][1] = strlen(argv[argc]);
+	long n = 0;
+	for (; list && list[n]; n++) {
+		if (n == max) return -E2BIG;
+		pairs[n][0] = (unsigned long)list[n];
+		pairs[n][1] = strlen(list[n]);
 	}
-	return kern(K_EXEC, (long)path, strlen(path), (long)pairs, argc, 0);
+	return n;
+}
+
+static long do_execve(const char *path, char *const argv[], char *const envp[])
+{
+	unsigned long args[KERN_MAX_ARGS][2], env[KERN_MAX_ENV][2];
+	long argc = to_pairs(argv, args, KERN_MAX_ARGS);
+	long envc = to_pairs(envp, env, KERN_MAX_ENV);
+	if (argc < 0 || envc < 0) return -E2BIG;
+	long len = strlen(path);
+	return kern6(K_EXEC, (long)path, len, (long)args, argc, (long)env, envc);
 }
 
 static long do_uname(struct utsname *u)
@@ -307,7 +326,8 @@ static long do_getaffinity(long size, unsigned char *mask)
 /* ---------------------------------------------------------------- signals */
 
 /* The kernel's sigaction layout is Kern's too; Kern takes fewer flags.
- * Kern handlers get (signal, NULL, registers), not siginfo and ucontext. */
+ * Every handler gets (signal, siginfo, registers): SA_SIGINFO needs no
+ * flag, and the third argument is Kern's register block, not a ucontext. */
 struct ksigaction {
 	unsigned long handler, flags, restorer, mask;
 };
@@ -354,6 +374,59 @@ static long do_sleep(long clock, long flags, const struct timespec *req)
 	return 0;
 }
 
+/* ------------------------------------------------------------ poll, select */
+
+static long ms_or_forever(const struct timespec *ts)
+{
+	return ts ? ms_of(ts) : -1;
+}
+
+/* Run a wait with `mask` as the signal mask, if there is one. */
+static long masked_poll(struct pollfd *fds, long n, long ms, const unsigned long *mask)
+{
+	unsigned long old;
+	if (mask) kern(K_SIGPROCMASK, SIG_SETMASK, (long)mask, (long)&old, 0, 0);
+	long r = kern(K_POLL, (long)fds, n, ms, 0, 0);
+	if (mask) kern(K_SIGPROCMASK, SIG_SETMASK, (long)&old, 0, 0, 0);
+	return r;
+}
+
+static long do_select(long n, fd_set *rd, fd_set *wr, fd_set *ex, long ms, const unsigned long *mask)
+{
+	struct pollfd fds[KERN_MAX_FDS];
+	long count = 0, ready = 0;
+	if (n < 0) return -EINVAL;
+	if (n > FD_SETSIZE) n = FD_SETSIZE;
+	for (int fd = 0; fd < n; fd++) {
+		short events = (rd && FD_ISSET(fd, rd) ? POLLIN : 0) | (wr && FD_ISSET(fd, wr) ? POLLOUT : 0)
+		             | (ex && FD_ISSET(fd, ex) ? POLLPRI : 0);
+		if (!events) continue;
+		if (fd >= KERN_MAX_FDS) return -EBADF;
+		fds[count++] = (struct pollfd){ .fd = fd, .events = events };
+	}
+	long r = masked_poll(fds, count, ms, mask);
+	if (r < 0) return r;
+	for (int fd = 0; fd < n; fd++) {
+		if (rd) FD_CLR(fd, rd);
+		if (wr) FD_CLR(fd, wr);
+		if (ex) FD_CLR(fd, ex);
+	}
+	for (long i = 0; i < count; i++) {
+		short got = fds[i].revents, asked = fds[i].events;
+		if (got & POLLNVAL) return -EBADF;
+		if (asked & POLLIN && got & (POLLIN | POLLHUP | POLLERR)) FD_SET(fds[i].fd, rd), ready++;
+		if (asked & POLLOUT && got & (POLLOUT | POLLERR)) FD_SET(fds[i].fd, wr), ready++;
+	}
+	return ready;
+}
+
+static long timeval_ms(const struct timeval *tv)
+{
+	if (!tv) return -1;
+	struct timespec ts = { tv->tv_sec, tv->tv_usec * 1000 };
+	return ms_of(&ts);
+}
+
 /* --------------------------------------------------------------- futexes */
 
 #define FUTEX_WAIT 0
@@ -362,16 +435,16 @@ static long do_sleep(long clock, long flags, const struct timespec *req)
 #define FUTEX_CMP_REQUEUE 4
 #define FUTEX_CMD_MASK 127
 
+/* FUTEX_WAIT's timeout is relative; Kern's is in milliseconds, 0 for none. */
 static long do_futex(volatile int *addr, long op, long val, const struct timespec *timeout)
 {
 	switch (op & FUTEX_CMD_MASK) {
-	case FUTEX_WAIT:
-		if (!timeout) return kern(K_FUTEX_WAIT, (long)addr, (unsigned)val, 0, 0, 0);
-		/* Kern's waits have no timeout: sleep a little and report a
-		 * spurious wake-up; musl's callers check the time and retry. */
-		if (*addr != (int)val) return -EAGAIN;
-		kern(K_SLEEP_MS, 1, 0, 0, 0, 0);
-		return 0;
+	case FUTEX_WAIT: {
+		long ms = 0;
+		if (timeout && !(ms = ms_of(timeout)))
+			return *addr == (int)val ? -ETIMEDOUT : -EAGAIN;
+		return kern(K_FUTEX_WAIT, (long)addr, (unsigned)val, ms, 0, 0);
+	}
 	case FUTEX_WAKE:
 		return kern(K_FUTEX_WAKE, (long)addr, (unsigned)val, 0, 0, 0);
 	case FUTEX_REQUEUE:
@@ -386,7 +459,6 @@ static long do_futex(volatile int *addr, long op, long val, const struct timespe
 
 hidden long __kern_syscall(long n, long a, long b, long c, long d, long e, long f)
 {
-	(void)f;
 	switch (n) {
 	/* files */
 	case SYS_read: return kern(K_READ, a, b, c, 0, 0);
@@ -434,6 +506,13 @@ hidden long __kern_syscall(long n, long a, long b, long c, long d, long e, long 
 	case SYS_pipe: return do_pipe((void *)a, 0);
 	case SYS_pipe2: return do_pipe((void *)a, b);
 	case SYS_ioctl: return do_ioctl(a, b, c);
+	case SYS_poll: return kern(K_POLL, a, b, (int)c, 0, 0);
+	case SYS_ppoll: return masked_poll((void *)a, b, ms_or_forever((void *)c), (void *)d);
+	case SYS_select: return do_select(a, (void *)b, (void *)c, (void *)d, timeval_ms((void *)e), 0);
+	case SYS_pselect6: {
+		const unsigned long *mask = f ? *(const unsigned long **)f : 0; /* {mask, size} */
+		return do_select(a, (void *)b, (void *)c, (void *)d, ms_or_forever((void *)e), mask);
+	}
 	case SYS_umask: return 022;
 	case SYS_chmod: case SYS_fchmod: case SYS_fchmodat: case SYS_utimensat:
 	case SYS_fsync: case SYS_fdatasync: case SYS_sync:
@@ -457,7 +536,7 @@ hidden long __kern_syscall(long n, long a, long b, long c, long d, long e, long 
 	case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid: return 0;
 	case SYS_setpgid: return kern(K_SETPGID, a, b, 0, 0, 0);
 	case SYS_wait4: return do_wait4(a, (void *)b, c);
-	case SYS_execve: return do_execve((void *)a, (void *)b);
+	case SYS_execve: return do_execve((void *)a, (void *)b, (void *)c);
 	case SYS_sched_yield: return kern(K_YIELD, 0, 0, 0, 0, 0);
 	case SYS_sched_getaffinity: return do_getaffinity(b, (void *)c);
 	case SYS_uname: return do_uname((void *)a);

@@ -211,7 +211,7 @@ fn exception(frame: &mut InterruptFrame) {
         // runs on the way back; otherwise the process ends, and the rest of
         // the system keeps running.
         let sig = fault_signal(frame.vector);
-        if !out_of_memory && task::raise_fault(sig) {
+        if !out_of_memory && task::raise_fault(sig, fault_info(frame, cr2)) {
             return;
         }
         let pid = task::current_pid();
@@ -238,6 +238,18 @@ fn exception(frame: &mut InterruptFrame) {
 }
 
 /// The signal a CPU fault in user mode kills the process with.
+/// The handler's `siginfo_t` for a fault: the address and why.
+fn fault_info(frame: &InterruptFrame, cr2: u64) -> signal::Info {
+    let (code, addr) = match frame.vector {
+        14 if frame.error & PF_PRESENT != 0 => (signal::SEGV_ACCERR, cr2),
+        14 => (signal::SEGV_MAPERR, cr2),
+        0 => (signal::FPE_INTDIV, frame.rip),
+        6 => (signal::ILL_ILLOPN, frame.rip),
+        _ => (signal::SI_KERNEL, frame.rip),
+    };
+    signal::Info { code, addr, ..Default::default() }
+}
+
 fn fault_signal(vector: u64) -> u8 {
     match vector {
         0 | 16 | 19 => signal::SIGFPE, // divide error, x87 / SIMD floating point

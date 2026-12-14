@@ -1,6 +1,6 @@
 //! Devices in /dev.
 
-use super::{FsError, Inode, Kind, Result};
+use super::{poll, FsError, Inode, Kind, Result};
 use crate::drivers::{keyboard, serial};
 use core::any::Any;
 
@@ -14,6 +14,10 @@ impl Inode for Console {
 
     fn kind(&self) -> Kind {
         Kind::Device
+    }
+
+    fn poll(&self) -> u16 {
+        if keyboard::has_input() { poll::POLLIN | poll::POLLOUT } else { poll::POLLOUT }
     }
 
     /// Blocks until at least one key is available (or a signal arrives).

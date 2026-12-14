@@ -68,6 +68,7 @@ pub mod sys {
     pub const SET_FS_BASE: u64 = 44;
     pub const FUTEX_WAIT: u64 = 45;
     pub const FUTEX_WAKE: u64 = 46;
+    pub const POLL: u64 = 47;
 }
 
 /// Raw system call: number in rax, up to six arguments, result in rax.
@@ -122,6 +123,7 @@ impl Errno {
     pub const ENAMETOOLONG: Errno = Errno(36);
     pub const ENOSYS: Errno = Errno(38);
     pub const ENOTEMPTY: Errno = Errno(39);
+    pub const ETIMEDOUT: Errno = Errno(110);
 
     pub fn name(self) -> &'static str {
         match self.0 {
@@ -149,6 +151,7 @@ impl Errno {
             36 => "name too long",
             38 => "not implemented",
             39 => "directory not empty",
+            110 => "timed out",
             _ => "unknown error",
         }
     }
@@ -257,6 +260,44 @@ pub fn wait(pid: Pid) -> Result<ExitStatus, Errno> {
     let mut raw: u64 = 0;
     check(unsafe { syscall(sys::WAIT, pid, &mut raw as *mut u64 as u64, 0) })?;
     Ok(ExitStatus::decode(raw))
+}
+
+/// One entry for `poll`: Linux's `struct pollfd`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollFd {
+    pub fd: i32,
+    /// What to wait for: `POLLIN`, `POLLOUT`.
+    pub events: i16,
+    /// What holds: those, or `POLLERR`, `POLLHUP`, `POLLNVAL`.
+    pub revents: i16,
+}
+
+pub const POLLIN: i16 = 0x1;
+pub const POLLOUT: i16 = 0x4;
+pub const POLLERR: i16 = 0x8;
+pub const POLLHUP: i16 = 0x10;
+pub const POLLNVAL: i16 = 0x20;
+
+/// Wait until one of `fds` is ready, for at most `timeout_ms` (negative:
+/// no limit); returns how many entries have `revents` set.
+pub fn poll(fds: &mut [PollFd], timeout_ms: i64) -> Result<u64, Errno> {
+    check(unsafe { syscall(sys::POLL, fds.as_mut_ptr() as u64, fds.len() as u64, timeout_ms as u64) })
+}
+
+/// Wait for any child to end (ECHILD if there are none).
+pub fn wait_any() -> Result<(Pid, ExitStatus), Errno> {
+    let mut raw: u64 = 0;
+    let pid = check(unsafe { syscall(sys::WAIT, u64::MAX, &mut raw as *mut u64 as u64, 0) })?;
+    Ok((pid, ExitStatus::decode(raw)))
+}
+
+/// Collect child `pid` if it has ended, without blocking.
+pub fn wait_nohang(pid: Pid) -> Result<Option<ExitStatus>, Errno> {
+    const WNOHANG: u64 = 1;
+    let mut raw: u64 = 0;
+    let r = check(unsafe { syscall(sys::WAIT, pid, &mut raw as *mut u64 as u64, WNOHANG) })?;
+    Ok((r != 0).then(|| ExitStatus::decode(raw)))
 }
 
 /// Collect any ended child without blocking: Some((pid, status)).

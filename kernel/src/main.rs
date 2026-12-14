@@ -125,7 +125,7 @@ extern "C" fn kmain() -> ! {
 
     let init = cmdline::get("init").unwrap_or("init");
     // Pid 1 starts in process group 1.
-    let inherit = task::Inherit { files: fs::FdTable::with_console(), cwd: alloc::string::String::from("/"), pgid: 1 };
+    let inherit = task::Inherit::new(fs::FdTable::with_console(), alloc::string::String::from("/"), 1);
     match task::spawn_program(init, &[init.as_bytes()], None, inherit) {
         Ok(pid) => ok(format_args!("started {} (pid {})", init, pid)),
         Err(e) => kprintln!("\x1b[91m[fail]\x1b[0m could not start {}: {}", init, e),
