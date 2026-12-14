@@ -27,7 +27,11 @@ USER_DIR := user/target/x86_64-kern-user/release
 MUSL     := musl/install
 MUSL_GCC := $(MUSL)/bin/musl-gcc
 C_DIR    := build/c
-C_FLAGS  := -static -no-pie -O2 -Wall -Wextra
+# Baseline x86-64 whatever the host compiler defaults to (Ubuntu 26.04's
+# targets x86-64-v3): Kern enables SSE but not AVX, so a VEX instruction is
+# an invalid opcode there.
+C_ARCH   := -march=x86-64 -mtune=generic
+C_FLAGS  := -static -no-pie -O2 -Wall -Wextra $(C_ARCH)
 OVMF     ?= $(firstword $(wildcard /usr/share/ovmf/OVMF.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/x64/OVMF.4m.fd /usr/share/OVMF/OVMF_CODE_4M.fd))
 
 .PHONY: all kernel user libc iso run run-uefi test clean distclean
@@ -55,7 +59,7 @@ musl/musl-$(MUSL_VERSION).tar.gz:
 musl/src/config.mak: musl/musl-$(MUSL_VERSION).tar.gz
 	rm -rf musl/src && mkdir -p musl/src
 	tar xzf $< -C musl/src --strip-components=1
-	cd musl/src && ./configure --prefix=$(CURDIR)/$(MUSL) --disable-shared CC=gcc >/dev/null
+	cd musl/src && ./configure --prefix=$(CURDIR)/$(MUSL) --disable-shared CC=gcc CFLAGS="$(C_ARCH)" >/dev/null
 
 $(MUSL)/lib/libc.a: musl/src/config.mak $(shell find libc/overlay -type f)
 	cp -r libc/overlay/. musl/src/
