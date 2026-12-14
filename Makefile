@@ -46,7 +46,9 @@ limine/limine:
 
 musl/musl-$(MUSL_VERSION).tar.gz:
 	mkdir -p musl
-	curl -sSfL -o $@.part https://musl.libc.org/releases/musl-$(MUSL_VERSION).tar.gz
+	# Debian's copy is the same file; the checksum covers either source.
+	curl -sSfL --connect-timeout 20 -o $@.part https://musl.libc.org/releases/musl-$(MUSL_VERSION).tar.gz || \
+	  curl -sSfL --connect-timeout 20 -o $@.part https://deb.debian.org/debian/pool/main/m/musl/musl_$(MUSL_VERSION).orig.tar.gz
 	echo "$(MUSL_SHA256)  $@.part" | sha256sum -c --quiet
 	mv $@.part $@
 
