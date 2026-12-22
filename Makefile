@@ -4,9 +4,14 @@
 LIMINE_VERSION := v11.4.1-binary
 MUSL_VERSION   := 1.2.5
 MUSL_SHA256    := a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4
-PROGRAMS       := init hello spin crash selftest ls cat mkdir rm echo ps sleep kill date wc mv df
+# Ported software, built against musl like the C programs.
+LUA_VERSION    := 5.4.7
+LUA_SHA256     := 9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30
+PROGRAMS       := init hello spin crash selftest ls cat mkdir rm echo ps sleep kill date wc mv df env
 # C programs (user/c/NAME.c), built against musl.
 C_PROGRAMS     := chello ctest
+# Software from elsewhere, built by its own rule below.
+PORTS          := lua
 ISO            := kern.iso
 TEST_ISO       := kern-test.iso
 DISK           := disk.img
@@ -67,6 +72,25 @@ $(MUSL)/lib/libc.a: musl/src/config.mak $(shell find libc/overlay -type f)
 
 libc: $(MUSL)/lib/libc.a
 
+# Lua: the interpreter (every source file but the compiler, luac.c), with
+# the POSIX features musl gives it.
+lua/lua-$(LUA_VERSION).tar.gz:
+	mkdir -p lua
+	curl -sSfL --connect-timeout 20 -o $@.part https://www.lua.org/ftp/lua-$(LUA_VERSION).tar.gz || \
+	  curl -sSfL --connect-timeout 20 -o $@.part https://deb.debian.org/debian/pool/main/l/lua5.4/lua5.4_$(LUA_VERSION).orig.tar.gz
+	echo "$(LUA_SHA256)  $@.part" | sha256sum -c --quiet
+	mv $@.part $@
+
+lua/src/lua.c: lua/lua-$(LUA_VERSION).tar.gz
+	rm -rf lua/src && mkdir -p lua/src
+	tar xzf $< -C lua/src --strip-components=2 lua-$(LUA_VERSION)/src
+	touch $@
+
+$(C_DIR)/lua: lua/src/lua.c $(MUSL)/lib/libc.a
+	mkdir -p $(C_DIR)
+	$(MUSL_GCC) -static -no-pie -O2 $(C_ARCH) -DLUA_USE_POSIX -o $@ \
+		$(filter-out lua/src/luac.c,$(wildcard lua/src/*.c)) -lm
+
 $(C_DIR)/%: user/c/%.c $(MUSL)/lib/libc.a
 	mkdir -p $(C_DIR)
 	$(MUSL_GCC) $(C_FLAGS) -o $@ $<
@@ -74,15 +98,16 @@ $(C_DIR)/%: user/c/%.c $(MUSL)/lib/libc.a
 # $(call make_iso,OUTPUT,COMMAND): stage everything in iso_root, run COMMAND
 # (to adjust the staged limine.conf), then write a hybrid BIOS/UEFI ISO.
 # Programs go into /bin of the initramfs, a ustar archive Limine loads;
-# init, the shell, is there as sh too.
+# init, the shell, is there as sh too. Lua scripts go into /lib/lua.
 define make_iso
 	rm -rf iso_root $(INITRD)
 	mkdir -p iso_root/boot/limine iso_root/EFI/BOOT $(INITRD)/bin
 	cp $(KERNEL) iso_root/boot/kernel
 	for p in $(PROGRAMS); do cp $(USER_DIR)/$$p $(INITRD)/bin/$$p; done
-	for p in $(C_PROGRAMS); do cp $(C_DIR)/$$p $(INITRD)/bin/$$p; done
+	for p in $(C_PROGRAMS) $(PORTS); do cp $(C_DIR)/$$p $(INITRD)/bin/$$p; done
 	cp $(USER_DIR)/init $(INITRD)/bin/sh  # the shell, for sh -c (system, popen)
-	tar --format=ustar --owner=0 --group=0 --numeric-owner -cf iso_root/boot/initrd.tar -C $(INITRD) bin
+	mkdir -p $(INITRD)/lib/lua && cp user/lua/*.lua $(INITRD)/lib/lua/
+	tar --format=ustar --owner=0 --group=0 --numeric-owner -cf iso_root/boot/initrd.tar -C $(INITRD) bin lib
 	cp limine.conf limine/limine-bios.sys limine/limine-bios-cd.bin limine/limine-uefi-cd.bin iso_root/boot/limine/
 	cp limine/BOOTX64.EFI limine/BOOTIA32.EFI iso_root/EFI/BOOT/
 	$(2)
@@ -94,13 +119,15 @@ define make_iso
 	./limine/limine bios-install $(1) >/dev/null 2>&1
 endef
 
-C_BINS := $(addprefix $(C_DIR)/,$(C_PROGRAMS))
+C_BINS := $(addprefix $(C_DIR)/,$(C_PROGRAMS) $(PORTS))
 
-$(ISO): kernel user $(C_BINS) limine/limine limine.conf
+LUA_SCRIPTS := $(wildcard user/lua/*.lua)
+
+$(ISO): kernel user $(C_BINS) $(LUA_SCRIPTS) limine/limine limine.conf
 	$(call make_iso,$(ISO),true)
 	@echo "Built $(ISO). Write it to a USB stick (dd / Rufus in DD mode) to boot real hardware."
 
-$(TEST_ISO): kernel user $(C_BINS) limine/limine limine.conf
+$(TEST_ISO): kernel user $(C_BINS) $(LUA_SCRIPTS) limine/limine limine.conf
 	$(call make_iso,$(TEST_ISO),sed -i -e 's/^timeout:.*/timeout: 0/' \
 		-e 's|^\(    path: .*\)|\1\n    cmdline: $(TEST_CMDLINE)|' iso_root/boot/limine/limine.conf)
 
@@ -129,4 +156,4 @@ clean:
 	cd user && cargo clean
 
 distclean: clean
-	rm -rf limine musl
+	rm -rf limine musl lua

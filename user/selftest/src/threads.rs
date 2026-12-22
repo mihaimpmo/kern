@@ -170,6 +170,7 @@ pub fn suite(t: &mut Suite) {
     fs_base(t);
     parallel(t);
     futexes(t);
+    interrupts(t);
 
     let r = run_child(&["thread-churn"]);
     check!(t, "60 threads started and joined", r == exited(0), "{:?}", r);
@@ -207,6 +208,39 @@ pub fn suite(t: &mut Suite) {
         check!(t, "a signal ends every thread of a process", r == Ok(ExitStatus::Killed(signal::SIGTERM)) && during == tasks + 6 && after == tasks,
                "{:?}, tasks {} -> {} -> {}", r, tasks, during, after);
     }
+}
+
+/// thread_interrupt: a sleeping thread wakes with EINTR; only our own
+/// threads can be interrupted.
+fn interrupts(t: &mut Suite) {
+    use ulib::Errno;
+    let sleeper = thread::spawn(|| {
+        let start = ulib::uptime_ms();
+        (raw(sys::SLEEP_MS, 10_000, 0, 0), ulib::uptime_ms() - start)
+    });
+    if let Ok(h) = sleeper {
+        ulib::sleep_ms(30);
+        let r = raw(sys::THREAD_INTERRUPT, h.tid(), 0, 0);
+        let (slept, took) = h.join();
+        check!(t, "thread_interrupt ends a thread's sleep with EINTR", r == 0 && slept == -Errno::EINTR.0 && took < 1000,
+               "{} -> {} after {} ms", r, slept, took);
+    }
+    // One that isn't waiting yet: its next wait ends at once.
+    let early = thread::spawn(|| {
+        while !GO.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        raw(sys::SLEEP_MS, 10_000, 0, 0)
+    });
+    static GO: AtomicBool = AtomicBool::new(false);
+    if let Ok(h) = early {
+        let r = raw(sys::THREAD_INTERRUPT, h.tid(), 0, 0);
+        GO.store(true, Ordering::Release);
+        let slept = h.join();
+        check!(t, "thread_interrupt before a wait ends that wait", r == 0 && slept == -Errno::EINTR.0, "{} -> {}", r, slept);
+    }
+    let r = raw(sys::THREAD_INTERRUPT, 999_999, 0, 0);
+    check!(t, "thread_interrupt of a thread that isn't ours is ESRCH", r == -Errno::ESRCH.0, "got {}", r);
 }
 
 /// futex_wait / futex_wake directly.

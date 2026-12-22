@@ -3,7 +3,7 @@
 //! the descriptor table unlocked, then the file used.
 
 use super::{check_user, copy_from_user, copy_out, copy_to_user, user_path, Errno, SysResult};
-use super::{EFAULT, EINTR, EINVAL, ENOTDIR, ERANGE};
+use super::{EFAULT, EINTR, EINVAL, ENOTDIR, ENOTTY, ERANGE};
 use crate::fs::{self, Kind, OpenFile, MAX_NAME};
 use crate::task::{self, Process};
 use alloc::sync::Arc;
@@ -323,4 +323,14 @@ pub fn poll(fds: u64, n: u64, timeout_ms: u64) -> SysResult {
             Err(task::Cut::TimedOut) => last_look = true,
         }
     }
+}
+
+/// The console's mode (`keyboard::mode`), through a descriptor for it.
+pub fn tty_mode(fd: u64, mode: u64) -> SysResult {
+    let file = process()?.files.lock().get(fd)?;
+    if file.inode.as_any().downcast_ref::<fs::dev::Console>().is_none() {
+        return Err(ENOTTY);
+    }
+    let new = (mode != u64::MAX).then_some(mode).map(|m| u32::try_from(m).map_err(|_| EINVAL)).transpose()?;
+    crate::drivers::keyboard::mode(new).map(u64::from).map_err(|()| EINVAL)
 }

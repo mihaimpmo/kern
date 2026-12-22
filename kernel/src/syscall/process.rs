@@ -300,3 +300,8 @@ pub fn set_foreground(pgid: u64) -> SysResult {
 pub fn time_ms() -> SysResult {
     Ok(rtc::now_ms(task::uptime_ms()))
 }
+
+/// `thread_interrupt(tid)`: see `task::interrupt_thread`.
+pub fn interrupt_thread(tid: u64) -> SysResult {
+    task::interrupt_thread(tid).map(|()| 0).map_err(|_| ESRCH)
+}

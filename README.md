@@ -12,7 +12,7 @@ A small monolithic x86-64 kernel written in Rust. It boots on real PCs (UEFI or 
 [ ok ] PS/2 keyboard
 [ ok ] PCI: 7 function(s)
 [ ok ] nvme0n1: NVMe 1b36:0010, 64 MiB
-[ ok ] filesystem: 20 file(s) from the initramfs
+[ ok ] filesystem: 23 file(s) from the initramfs
 [ ok ] nvme0n1: Kern filesystem mounted at /disk
 [ ok ] started init (pid 1)
 
@@ -22,7 +22,11 @@ kern:/> crash
 [kernel] process 3 killed: Page fault at 0x400012 (address 0xffffffff80000000)
 [3] killed by SIGSEGV
 kern:/> ls /bin | wc -l
-20
+22
+kern:/> lua
+Lua 5.4.7  Copyright (C) 1994-2024 Lua.org, PUC-Rio
+> print(6*7)
+42
 ```
 
 ## What it has
@@ -45,14 +49,15 @@ kern:/> ls /bin | wc -l
 | Files | VFS with an in-memory root (`/bin` from an initramfs, `/tmp`, `/dev`), file descriptors, working directory, redirection, rename |
 | Storage | PCI enumeration, NVMe driver, write-through block cache; **KFS**, Kern's own on-disk filesystem, mounted at `/disk` |
 | User memory | Demand-paged regions: `brk`, `mmap`/`munmap`/`mprotect`, 8 MiB stack; `Vec`/`String`/`Box` in user programs |
-| Syscalls | 47: processes (spawn with argv, environment and file actions, exec, wait for a child, any child or a process group, kill, process groups), threads, signals (sigaction, sigprocmask, sigsuspend), memory (brk, mmap, ...), files (open, read, write, lseek, stat, readdir, mkdir, unlink, rename, chdir, dup2, pipe, poll, statfs, ...), time |
+| Syscalls | 49: processes (spawn with argv, environment and file actions, exec, wait for a child, any child or a process group, kill, process groups), threads (with interrupting one's blocking call), signals (sigaction, sigprocmask, sigsuspend), memory (brk, mmap, ...), files (open, read, write, lseek, stat, readdir, mkdir, unlink, rename, chdir, dup2, pipe, poll, statfs, console modes, ...), time |
 | Threads | Several threads per process sharing memory, files and handlers, run in parallel on all CPUs; per-thread FS base for thread-local storage; `exit` ends every thread; munmap/mprotect shoot down stale TLB entries on CPUs running the other threads. futexes with timeouts; `ulib::thread::spawn`/`join` and a futex-based `ulib::sync::Mutex` |
 | Signals | Handlers on the user stack (Linux-style `sigaction`, `sigreturn`) with a `siginfo_t` (sender, child status, fault address), blocking masks, `sigsuspend`, SIGCHLD; `kill`, process groups, Ctrl+C interrupts the foreground job; CPU faults raise SIGSEGV/SIGILL/SIGFPE, which a handler can catch |
 | Pipes | 64 KiB pipes with EOF and EPIPE, close-on-spawn descriptors; `poll` on pipes and the console |
 | Clock | Date and time from the CMOS real-time clock |
-| Drivers | Framebuffer text console (with ANSI colours), PS/2 keyboard, buffered serial port |
-| C programs | musl 1.2.5 ported to Kern: its system-call layer is replaced by a translation onto Kern's calls (`libc/`), so stdio, malloc, files, directories, signals, time, thread-local storage, POSIX threads (mutexes, condition variables, semaphores, timed waits), environment variables, `posix_spawn`, `waitpid`, `system()`, `popen()`, `poll`/`select` and `siginfo` work in C; `chello` and `ctest` are built with it |
-| User space | `ulib` (mini standard library); a shell (`init`, also `/bin/sh` for `sh -c`) with pipelines, redirection, job control and history; `ls`, `cat`, `echo`, `wc`, `mkdir`, `rm`, `ps`, `kill`, `sleep`, `date`; demo programs |
+| Drivers | Framebuffer text console (with ANSI colours), PS/2 keyboard with a terminal-style line discipline (canonical mode with echo, backspace, Ctrl+U and Ctrl+D, or raw), buffered serial port |
+| C programs | musl 1.2.5 ported to Kern: its system-call layer is replaced by a translation onto Kern's calls (`libc/`), so stdio, malloc, files, directories, signals, time, thread-local storage, POSIX threads (mutexes, condition variables, semaphores, timed waits, cancellation), environment variables, `posix_spawn`, `waitpid`, `system()`, `popen()`, `poll`/`select`, `siginfo` and termios (canonical/raw, echo) work in C; `chello` and `ctest` are built with it |
+| Ported software | **Lua 5.4.7** (`/bin/lua`), built unchanged from its release; its interactive prompt and a test script (`/lib/lua/test.lua`: files, `os.date`, `io.popen`, `os.execute`, garbage collection, ...) run on Kern |
+| User space | `ulib` (mini standard library); a shell (`init`, also `/bin/sh` for `sh -c`) with pipelines, redirection, job control, history and variables (`$NAME`, `$?`, `NAME=value cmd`, passed to programs as their environment); `ls`, `cat`, `echo`, `wc`, `mkdir`, `rm`, `ps`, `kill`, `sleep`, `date`, `env`; demo programs |
 
 ## Project layout
 
@@ -79,12 +84,13 @@ kern/
 │   ├── linker.ld       user programs start at 0x400000
 │   ├── ulib/           syscalls, print!/println!, args, heap allocator, _start, panic handler
 │   ├── init/           the shell
-│   ├── ls/ cat/ wc/ ...   utilities: ls cat echo wc mkdir rm mv df ps kill sleep date
+│   ├── ls/ cat/ wc/ ...   utilities: ls cat echo wc mkdir rm mv df ps kill sleep date env
 │   ├── hello/          prints with pauses (run several with `hello &`)
 │   ├── spin/           hogs the CPU to show preemption
 │   ├── crash/          writes to kernel memory to show protection
 │   ├── selftest/       kernel checks run by `make test`
-│   └── c/              C programs (built with musl): chello, ctest
+│   ├── c/              C programs (built with musl): chello, ctest
+│   └── lua/            Lua scripts, installed in /lib/lua (test.lua: Lua's checks)
 ├── libc/overlay/       Kern's replacement for musl's system-call layer
 ├── tools/kfs.py        KFS disk images: mkfs, check, ls, cat, put
 └── tests/run.py        boots the test ISOs in QEMU and checks the results
@@ -112,7 +118,7 @@ make run-uefi   # test in QEMU, UEFI
 make test       # automated tests in QEMU (needs python3)
 ```
 
-The first build also downloads musl (checked against a pinned SHA-256) into `musl/` and builds it with Kern's overlay; `make distclean` removes it.
+The first build also downloads musl and Lua (each checked against a pinned SHA-256, with Debian's identical copy as a fallback source) into `musl/` and `lua/`, and builds musl with Kern's overlay and Lua against it; `make distclean` removes them.
 
 The Makefile sets `RUSTC_BOOTSTRAP=1` so a stable Rust toolchain can rebuild `core`/`alloc` for the bare-metal targets. With a nightly toolchain that variable is unnecessary. The kernel is built for `x86_64-unknown-none`; user programs for `user/x86_64-kern-user.json`, the same target with SSE floating point enabled.
 
@@ -156,7 +162,9 @@ Nothing is written to the internal disk. The kernel does drive NVMe SSDs, but it
 
 **Add a user program:** copy `user/hello`, then add it to `members` in `user/Cargo.toml` and `PROGRAMS` in the Makefile. It ends up in `/bin`, and the shell can run it by name, with arguments (`ulib::args()`).
 
-**Add a C program:** put it in `user/c/NAME.c` and add `NAME` to `C_PROGRAMS` in the Makefile. It is built with `musl/install/bin/musl-gcc -static`. Start other programs with `posix_spawn`, `system()` or `popen()`; `fork` doesn't work (Kern starts programs with `spawn`, and has no copy-on-write address spaces to clone). Also missing: sockets, memory-mapped files, sessions (`setsid` gives a new process group), and a `ucontext_t` for handlers (the third argument is Kern's register block). Each Linux call musl makes is translated in `libc/overlay/src/kern/syscall.c`; anything missing there fails with ENOSYS.
+**Add a C program:** put it in `user/c/NAME.c` and add `NAME` to `C_PROGRAMS` in the Makefile. It is built with `musl/install/bin/musl-gcc -static`. Start other programs with `posix_spawn`, `system()` or `popen()`; `fork` doesn't work (Kern starts programs with `spawn`, and has no copy-on-write address spaces to clone). Also missing: sockets, memory-mapped files, sessions (`setsid` gives a new process group), a `ucontext_t` for handlers (the third argument is Kern's register block), and asynchronous thread cancellation of a thread that never makes a system call (cancellation acts at cancellation points and interrupts blocking calls). Each Linux call musl makes is translated in `libc/overlay/src/kern/syscall.c`; anything missing there fails with ENOSYS.
+
+**Port C software:** add a download rule with a pinned checksum and a build rule with `$(MUSL_GCC)` and `$(C_ARCH)` to the Makefile, as for Lua, and its name to `PORTS`.
 
 **Add a system call:** add a number in `syscall_dispatch` (`kernel/src/syscall/mod.rs`) and a handler in `file.rs`, `process.rs` or `memory.rs` next to it, plus a wrapper in `user/ulib`. Only touch user memory through `copy_from_user` / `copy_to_user`; with SMAP on, anything else faults. Add a check for it to `user/selftest` and run `make test`.
 
@@ -166,12 +174,12 @@ Nothing is written to the internal disk. The kernel does drive NVMe SSDs, but it
 
 ### Suggested next steps, roughly in order
 
-1. **C library, part 3:** port real software (a Lua interpreter, sbase-style utilities), adding what it turns out to need, such as cancelling a thread blocked in a system call; and let the shell set environment variables.
-2. **SMP, part 3:** split the scheduler lock, so the per-CPU queues stop sharing one lock.
-3. **PCI enumeration** through ACPI MCFG; it's the gateway to every modern device.
-4. **Storage, part 2:** interrupt-driven NVMe with several commands in flight, AHCI for SATA disks, partitions (GPT), a journal for KFS, and FAT32 for exchanging files.
-5. **USB:** xHCI + HID keyboard.
-6. Reclaim bootloader memory, a buddy allocator for contiguous frames (needed for DMA).
+1. **SMP, part 3:** split the scheduler lock, so the per-CPU queues stop sharing one lock.
+2. **PCI enumeration** through ACPI MCFG; it's the gateway to every modern device.
+3. **Storage, part 2:** interrupt-driven NVMe with several commands in flight, AHCI for SATA disks, partitions (GPT), a journal for KFS, and FAT32 for exchanging files.
+4. **USB:** xHCI + HID keyboard.
+5. Reclaim bootloader memory, a buddy allocator for contiguous frames (needed for DMA).
+6. **C library, part 4:** more ported software (sbase-style utilities, a text editor, which raw console mode now allows), sockets once there is a network driver, and quoting in the shell.
 
 ## Design notes
 

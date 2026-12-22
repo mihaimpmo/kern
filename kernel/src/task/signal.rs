@@ -147,6 +147,9 @@ pub struct Signals {
     info: [Info; MAX as usize],
     /// The mask to restore after `sigsuspend` has run a handler.
     pub saved_mask: Option<u64>,
+    /// Set by `thread_interrupt`: the next interruptible wait (or the one
+    /// going on) ends with EINTR, as for a signal, and clears it.
+    interrupt: bool,
 }
 
 impl Signals {
@@ -158,6 +161,7 @@ impl Signals {
             actions: [Action { handler: 0, flags: 0, restorer: 0, mask: 0 }; MAX as usize],
             info: [NO_INFO; MAX as usize],
             saved_mask: None,
+            interrupt: false,
         }
     }
 
@@ -180,6 +184,17 @@ impl Signals {
 
     pub fn blocked(&self) -> u64 {
         self.blocked
+    }
+
+    /// Ask the thread's next (or current) interruptible wait to end.
+    pub fn interrupt(&mut self) {
+        self.interrupt = true;
+    }
+
+    /// Whether an interruptible wait must end now (EINTR): for a signal to
+    /// act on, or an interrupt, which this consumes.
+    pub fn cuts_wait(&mut self) -> bool {
+        self.deliverable() != 0 || core::mem::take(&mut self.interrupt)
     }
 
     pub fn set_blocked(&mut self, mask: u64) {
@@ -223,7 +238,7 @@ impl Signals {
     /// What another thread of the same process starts with: the same
     /// actions and mask, nothing pending.
     pub fn for_new_thread(&self) -> Signals {
-        Signals { pending: 0, blocked: self.blocked, actions: self.actions, info: Signals::new().info, saved_mask: None }
+        Signals { pending: 0, blocked: self.blocked, actions: self.actions, info: Signals::new().info, saved_mask: None, interrupt: false }
     }
 
     /// A spawned process's start: `blocked` masked, the catchable signals

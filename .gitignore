@@ -6,3 +6,4 @@ musl/
 build/
 __pycache__/
 *.img
+/lua/

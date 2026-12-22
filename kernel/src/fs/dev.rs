@@ -29,7 +29,7 @@ impl Inode for Console {
         // Let the serial buffer drain rather than making the console fall
         // back to slow synchronous output (2x: '\r' is added per '\n').
         while !serial::has_room(2 * buf.len()) {
-            crate::task::sleep_ms(1);
+            crate::task::nap_ms(1);
         }
         crate::console::write_bytes(buf);
         Ok(buf.len())

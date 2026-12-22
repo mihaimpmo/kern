@@ -16,6 +16,7 @@ pub mod sync;
 pub mod thread;
 pub mod time;
 
+use alloc::vec::Vec;
 use core::arch::{asm, global_asm};
 use core::fmt;
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
@@ -69,6 +70,8 @@ pub mod sys {
     pub const FUTEX_WAIT: u64 = 45;
     pub const FUTEX_WAKE: u64 = 46;
     pub const POLL: u64 = 47;
+    pub const TTY_MODE: u64 = 48;
+    pub const THREAD_INTERRUPT: u64 = 49;
 }
 
 /// Raw system call: number in rax, up to six arguments, result in rax.
@@ -117,6 +120,7 @@ impl Errno {
     pub const EISDIR: Errno = Errno(21);
     pub const EINVAL: Errno = Errno(22);
     pub const EMFILE: Errno = Errno(24);
+    pub const ENOTTY: Errno = Errno(25);
     pub const ENOSPC: Errno = Errno(28);
     pub const EPIPE: Errno = Errno(32);
     pub const ERANGE: Errno = Errno(34);
@@ -145,6 +149,7 @@ impl Errno {
             21 => "is a directory",
             22 => "invalid argument",
             24 => "too many open files",
+            25 => "not a terminal",
             28 => "no space left on the disk",
             32 => "broken pipe",
             34 => "buffer too small",
@@ -199,21 +204,42 @@ pub const MAX_ARGS: usize = 64;
 /// its `argv[1..]`; `argv[0]` is `name`. The child inherits our file
 /// descriptors and working directory. Returns its pid.
 pub fn spawn(name: &str, args: &[&str]) -> Result<Pid, Errno> {
-    start(sys::SPAWN, name, args)
+    start(sys::SPAWN, name, args, &[])
+}
+
+/// Most environment strings `spawn_env` and `exec_env` accept.
+pub const MAX_ENV: usize = 256;
+
+/// `spawn`, giving the child an environment of NAME=value strings (`spawn`
+/// gives it none).
+pub fn spawn_env(name: &str, args: &[&str], env: &[&str]) -> Result<Pid, Errno> {
+    start(sys::SPAWN, name, args, env)
+}
+
+/// `exec`, with an environment for the new program.
+pub fn exec_env(name: &str, args: &[&str], env: &[&str]) -> Errno {
+    match start(sys::EXEC, name, args, env) {
+        Ok(_) => unreachable!("exec returned"),
+        Err(e) => e,
+    }
 }
 
 /// Replace this program with another, found like `spawn`'s, keeping the
 /// pid and file descriptors (except those opened with `CLOSE_ON_SPAWN`).
 /// Signal handlers go back to the default action. Returns only on failure.
 pub fn exec(name: &str, args: &[&str]) -> Errno {
-    match start(sys::EXEC, name, args) {
+    match start(sys::EXEC, name, args, &[]) {
         Ok(_) => unreachable!("exec returned"),
         Err(e) => e,
     }
 }
 
-fn start(call: u64, name: &str, args: &[&str]) -> Result<u64, Errno> {
-    if args.len() + 1 > MAX_ARGS {
+/// The spawn action that adds an environment string (see the kernel's
+/// `process::apply_actions`): kind, fd, arg, string, length.
+const ACTION_ENV: u64 = 8;
+
+fn start(call: u64, name: &str, args: &[&str], env: &[&str]) -> Result<u64, Errno> {
+    if args.len() + 1 > MAX_ARGS || env.len() > MAX_ENV {
         return Err(Errno::E2BIG);
     }
     let mut pairs = [[0u64; 2]; MAX_ARGS];
@@ -221,7 +247,14 @@ fn start(call: u64, name: &str, args: &[&str]) -> Result<u64, Errno> {
         *pair = [arg.as_ptr() as u64, arg.len() as u64];
     }
     let argc = args.len() as u64 + 1;
-    check(unsafe { syscall6(call, name.as_ptr() as u64, name.len() as u64, pairs.as_ptr() as u64, argc, 0, 0) })
+    // Environment strings are spawn actions, and exec's last two arguments
+    // as (pointer, length) pairs.
+    let list: Vec<[u64; 5]> = env.iter().map(|e| [ACTION_ENV, 0, 0, e.as_ptr() as u64, e.len() as u64]).collect();
+    let pairs_env: Vec<[u64; 2]> = env.iter().map(|e| [e.as_ptr() as u64, e.len() as u64]).collect();
+    let env_ptr = if call == sys::SPAWN { list.as_ptr() as u64 } else { pairs_env.as_ptr() as u64 };
+    check(unsafe {
+        syscall6(call, name.as_ptr() as u64, name.len() as u64, pairs.as_ptr() as u64, argc, env_ptr, env.len() as u64)
+    })
 }
 
 /// How a process ended.
@@ -283,6 +316,19 @@ pub const POLLNVAL: i16 = 0x20;
 /// no limit); returns how many entries have `revents` set.
 pub fn poll(fds: &mut [PollFd], timeout_ms: i64) -> Result<u64, Errno> {
     check(unsafe { syscall(sys::POLL, fds.as_mut_ptr() as u64, fds.len() as u64, timeout_ms as u64) })
+}
+
+/// Console modes for `tty_mode`: a read returns an edited line (Ctrl+D on
+/// an empty one: end of file), and typed keys are shown. Both are on at
+/// boot; with neither, a read returns keys as they arrive.
+pub const TTY_CANONICAL: u32 = 1;
+pub const TTY_ECHO: u32 = 2;
+
+/// Set the console's mode, given a descriptor for it (ENOTTY for any
+/// other file), or only ask with `None`. Returns the mode it had.
+pub fn tty_mode(fd: u64, mode: Option<u32>) -> Result<u32, Errno> {
+    let mode = mode.map_or(u64::MAX, u64::from);
+    check(unsafe { syscall(sys::TTY_MODE, fd, mode, 0) }).map(|m| m as u32)
 }
 
 /// Wait for any child to end (ECHILD if there are none).
@@ -511,6 +557,22 @@ macro_rules! println {
 
 static ARGC: AtomicUsize = AtomicUsize::new(0);
 static ARGV: AtomicPtr<*const u8> = AtomicPtr::new(core::ptr::null_mut());
+
+/// The program's environment: NAME=value strings, after argv's NULL on the
+/// entry stack. A string that is not valid UTF-8 is skipped.
+pub fn env() -> impl Iterator<Item = &'static str> {
+    let argv = ARGV.load(Ordering::Relaxed);
+    let mut at = unsafe { argv.add(ARGC.load(Ordering::Relaxed) + 1) };
+    core::iter::from_fn(move || unsafe {
+        if argv.is_null() || (*at).is_null() {
+            return None;
+        }
+        let s = core::ffi::CStr::from_ptr(*at as *const core::ffi::c_char);
+        at = at.add(1);
+        Some(s.to_str().ok())
+    })
+    .flatten()
+}
 
 /// The program's arguments, starting with its name. An argument that is not
 /// valid UTF-8 reads as "".

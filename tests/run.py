@@ -31,8 +31,17 @@ STEP_TIMEOUT = 15
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
+ERASED = re.compile(r"[^\n\x08]\x08")
+
+
 def clean(text):
-    return ANSI.sub("", text).replace("\r", "")
+    """The log as a screen would show it: no colours, and backspaces applied."""
+    text = ANSI.sub("", text).replace("\r", "")
+    while "\x08" in text:
+        text, n = ERASED.subn("", text)
+        if n == 0:
+            break
+    return text
 
 
 def read_log(path):
@@ -118,8 +127,10 @@ def run_persistence(iso, workdir):
 # ---------------------------------------------------------------- shell test
 
 KEYS = {" ": "spc", "&": "shift-7", "-": "minus", ".": "dot", "/": "slash", "_": "shift-minus",
-        ">": "shift-dot", "<": "shift-comma", "|": "shift-backslash"}
-TOKENS = {"<up>": "up", "<down>": "down", "<esc>": "esc", "<bs>": "backspace", "<ctrl-c>": "ctrl-c"}
+        ">": "shift-dot", "<": "shift-comma", "|": "shift-backslash", "(": "shift-9", ")": "shift-0",
+        "*": "shift-8", "=": "equal", ",": "comma", '"': "shift-apostrophe", "$": "shift-4", "?": "shift-slash",
+        "{": "shift-bracket_left", "}": "shift-bracket_right", "[": "bracket_left", "]": "bracket_right", "!": "shift-1"}
+TOKENS = {"<up>": "up", "<down>": "down", "<esc>": "esc", "<bs>": "backspace", "<ctrl-c>": "ctrl-c", "<ctrl-d>": "ctrl-d"}
 
 # (what to type, regex that must newly appear in the output). Typed text is
 # followed by Enter unless it ends in a key token. PROMPT matches any prompt,
@@ -133,6 +144,13 @@ SHELL_STEPS = [
     ("hello x", r"usage: hello \[count\]"),
     ("chello kern", r'argv\[1\] = "kern"'),     # a C program, on musl
     ("sh -c echo two words | wc -w", r"^2$"),   # the shell as sh, from the shell
+    ("lua -v", r"^Lua 5\.4\.7"),
+    # Lua's own prompt: it reads the console in canonical mode, so what is
+    # typed is echoed and edited by the kernel, and Ctrl+D ends the input.
+    ("lua", r"^> $"),
+    ('print(6*7, "kern")', r'^> print\(6\*7, "kern"\)\n42\tkern$'),
+    ("print(12<bs><bs>3)", r"^> print\(3\)\n3$"),
+    ("<ctrl-d>", PROMPT),
     ("crash", r"killed by SIGSEGV"),
     ("no-such-thing", r"no-such-thing: command not found"),
     ("<up><up>", r"kern:/> crash$"),        # history recall redraws the line
@@ -155,9 +173,20 @@ SHELL_STEPS = [
     ("cat note", r"cat: note: no such file or directory"),
     ("cd nowhere", r"cd: nowhere: no such file or directory"),
     ("echo piped words | cat", r"^piped words$"),
-    ("ls /bin | wc -l", r"^20$"),
+    ("ls /bin | wc -l", r"^22$"),
     ("echo a b c | cat | wc -w", r"^3$"),
     ("date", r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC$"),
+    # Variables: expanded by the shell, and the environment of programs.
+    ("GREETING=hello", PROMPT),
+    ("echo $GREETING, ${GREETING}!", r"^hello, hello!$"),
+    ("env", r"^GREETING=hello$"),
+    ("WHO=kern env | wc -l", r"^2$"),        # for that command only...
+    ("env | wc -l", r"^1$"),
+    ('lua -e print(os.getenv("GREETING"))', r"^hello$"),   # ...and to C programs
+    ("ctest exit 7", PROMPT),
+    ("echo $?", r"^7$"),
+    ("unset GREETING", PROMPT),
+    ("echo [$GREETING]", r"^\[\]$"),
     # Ctrl+C interrupts the foreground job (once it has started: a key
     # pressed before that is just input, as on any terminal)...
     ("sleep 100", r"> sleep 100$"),

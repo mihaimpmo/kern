@@ -834,7 +834,7 @@ pub fn wait(which: WaitFor, block: bool) -> Result<Option<(Pid, ExitStatus)>, Wa
         if !block {
             return Ok(None);
         }
-        if s.current().signals.deliverable() != 0 {
+        if s.current().signals.cuts_wait() {
             return Err(WaitError::Interrupted);
         }
         CHILD_EXITED.block_locked(&mut s);
@@ -927,6 +927,21 @@ fn post_locked(s: &mut Scheduler, pid: Pid, sig: u8, info: signal::Info) {
     }
 }
 
+/// Make thread `tid`, of the calling process, give up its interruptible
+/// wait with EINTR, as a signal would, or its next one if it isn't waiting.
+/// This is how the C library cancels a thread blocked in a system call.
+pub fn interrupt_thread(tid: Pid) -> Result<(), KillError> {
+    let mut s = SCHED.lock();
+    let me = s.current().tgid;
+    let t = s.tasks.get_mut(&tid).filter(|t| t.tgid == me && t.alive()).ok_or(KillError::NotFound)?;
+    t.signals.interrupt();
+    match (t.state, t.cpu) {
+        (State::Blocked | State::Sleeping, _) => s.make_ready(tid),
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Put process `pid` in group `pgid`. Only the caller and its children can
 /// be moved.
 pub fn set_process_group(pid: Pid, pgid: Pid) -> Result<(), KillError> {
@@ -1002,7 +1017,7 @@ pub fn sigsuspend(mask: u64) {
         s.set_blocked(mask);
     });
     while with_signals(|s| s.deliverable()) == 0 {
-        sleep_ms(u64::MAX); // returns early for a signal
+        let _ = sleep_ms(u64::MAX); // returns early for a signal
     }
 }
 
@@ -1159,13 +1174,33 @@ pub fn yield_now() {
     schedule(&mut SCHED.lock());
 }
 
-/// Sleep for `ms` milliseconds, or until a signal arrives.
-pub fn sleep_ms(ms: u64) {
+/// Sleep for `ms` milliseconds, or until a signal arrives (or an
+/// interrupt, see `interrupt_thread`): then returns `Err(Interrupted)`.
+pub fn sleep_ms(ms: u64) -> Result<(), Interrupted> {
     let mut s = SCHED.lock();
     let t = s.current();
-    if t.signals.deliverable() != 0 {
-        return;
+    if t.signals.cuts_wait() {
+        return Err(Interrupted);
     }
+    let wake_at = uptime_ms().saturating_add(ms.max(1));
+    t.wake_at = wake_at;
+    t.state = State::Sleeping;
+    let pid = t.pid;
+    s.sleeping.push(pid);
+    schedule(&mut s);
+    // Woken before its time: by a signal or an interrupt.
+    if uptime_ms() < wake_at && s.current().signals.cuts_wait() {
+        return Err(Interrupted);
+    }
+    Ok(())
+}
+
+/// Sleep for about `ms` milliseconds whatever happens (a signal may end it
+/// early, but stays pending, and an interrupt stays set): for waits that
+/// can't fail, like letting the serial buffer drain.
+pub fn nap_ms(ms: u64) {
+    let mut s = SCHED.lock();
+    let t = s.current();
     t.wake_at = uptime_ms().saturating_add(ms.max(1));
     t.state = State::Sleeping;
     let pid = t.pid;
@@ -1271,7 +1306,7 @@ impl WaitQueue {
     /// returning with the lock released.
     pub fn wait_interruptible<'a, T>(&self, guard: SpinLockGuard<'a, T>) -> Result<SpinLockGuard<'a, T>, Interrupted> {
         let mut s = SCHED.lock();
-        if s.current().signals.deliverable() != 0 {
+        if s.current().signals.cuts_wait() {
             drop(s);
             return Err(Interrupted);
         }
@@ -1279,7 +1314,7 @@ impl WaitQueue {
         let (lock, irq) = guard.release();
         schedule(&mut s);
         self.dequeue_current(&mut s);
-        let interrupted = s.current().signals.deliverable() != 0;
+        let interrupted = s.current().signals.cuts_wait();
         drop(s);
         if interrupted {
             return Err(Interrupted); // `irq` restores the interrupt state
@@ -1291,7 +1326,7 @@ impl WaitQueue {
     /// `uptime_ms` time), returning with the lock released.
     pub fn wait_until<'a, T>(&self, guard: SpinLockGuard<'a, T>, deadline: u64) -> Result<SpinLockGuard<'a, T>, Cut> {
         let mut s = SCHED.lock();
-        if s.current().signals.deliverable() != 0 {
+        if s.current().signals.cuts_wait() {
             drop(s);
             return Err(Cut::Interrupted);
         }
@@ -1312,7 +1347,7 @@ impl WaitQueue {
         let t = s.current();
         t.timed_block = false;
         let timed_out = core::mem::take(&mut t.timed_out);
-        let interrupted = t.signals.deliverable() != 0;
+        let interrupted = t.signals.cuts_wait();
         drop(s);
         if interrupted {
             return Err(Cut::Interrupted);

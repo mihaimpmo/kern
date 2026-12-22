@@ -38,6 +38,12 @@ fn main() -> i32 {
         [] => run_all(),
         ["exit", code] => code.parse().unwrap_or(-1),
         ["argcheck", rest @ ..] => (rest != ["one", "two words", ""]) as i32,
+        // Whether the environment is exactly the arguments.
+        ["env", expected @ ..] => ulib::env().ne(expected.iter().copied()) as i32,
+        ["execenv"] => {
+            ulib::exec_env(NAME, &["env", "C=3"], &["C=3"]);
+            100
+        }
         ["fault"] => unsafe {
             core::ptr::write_volatile(0xffff_ffff_8000_0000 as *mut u64, 0);
             0
@@ -301,6 +307,13 @@ fn processes(t: &mut Suite) {
     let r = spawn_raw(dup2_bad.as_ptr() as u64, 1);
     check!(t, "a spawn action on a closed descriptor is EBADF", r == -Errno::EBADF.0, "got {}", r);
 
+    // Environments: given with spawn or exec, none otherwise.
+    let given = ulib::spawn_env(NAME, &["env", "A=1", "B=two words"], &["A=1", "B=two words"]).and_then(ulib::wait);
+    let none = run_child(&["env"]);
+    let exec = run_child(&["execenv"]);
+    check!(t, "spawn and exec pass an environment", given == exited(0) && none == exited(0) && exec == exited(0),
+        "{:?} {:?} {:?}", given, none, exec);
+
     // poll on a pipe: times out while empty, then sees data; a closed fd
     // is POLLNVAL.
     if let Ok((r, w)) = fs::pipe(0) {
@@ -318,6 +331,22 @@ fn processes(t: &mut Suite) {
         let r = ulib::poll(&mut bad, 0);
         check!(t, "poll on a closed descriptor is POLLNVAL", r == Ok(1) && bad[0].revents == ulib::POLLNVAL, "{:?} {:?}", r, bad);
     }
+
+    // The console's modes: canonical with echo from boot, raw on request.
+    // Nothing else is a terminal.
+    let boot = ulib::tty_mode(ulib::STDIN, None);
+    let raw_mode = ulib::tty_mode(ulib::STDIN, Some(0)).and_then(|_| ulib::tty_mode(ulib::STDIN, None));
+    let bad = ulib::tty_mode(ulib::STDIN, Some(8));
+    let _ = ulib::tty_mode(ulib::STDIN, Some(ulib::TTY_CANONICAL | ulib::TTY_ECHO));
+    let pipe = fs::pipe(0).map(|(r, w)| {
+        let mode = ulib::tty_mode(r, None);
+        let _ = fs::close(r);
+        let _ = fs::close(w);
+        mode
+    });
+    check!(t, "console modes; a pipe isn't a terminal",
+        boot == Ok(3) && raw_mode == Ok(0) && bad == Err(Errno::EINVAL) && pipe == Ok(Err(Errno::ENOTTY)),
+        "{:?} {:?} {:?} {:?}", boot, raw_mode, bad, pipe);
 
     // Several children at once, collected in reverse order.
     let mut pids = [0; 16];
@@ -1001,6 +1030,8 @@ fn c_programs(t: &mut Suite) {
     check!(t, "the C library works (ctest)", r == exited(0), "{:?} failed checks", r);
     let r = ulib::spawn("ctest", &["exec", "/bin/selftest", "exit", "5"]).and_then(ulib::wait);
     check!(t, "execv from C", r == exited(5), "{:?}", r);
+    let r = ulib::spawn("lua", &["/lib/lua/test.lua"]).and_then(ulib::wait);
+    check!(t, "Lua runs its tests", r == exited(0), "{:?} failed checks", r);
 }
 
 fn leaks(t: &mut Suite) {

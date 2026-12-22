@@ -27,6 +27,7 @@
 #include <string.h>
 #include <poll.h>
 #include <time.h>
+#include <termios.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/mman.h>
@@ -48,8 +49,12 @@ enum {
 	K_DUP2 = 28, K_PIPE = 29, K_KILL = 30, K_SETPGID = 31, K_TIME_MS = 33,
 	K_RENAME = 34, K_EXEC = 36, K_SIGACTION = 37, K_SIGPROCMASK = 38,
 	K_SIGSUSPEND = 40, K_THREAD_EXIT = 42, K_GETTID = 43, K_SET_FS_BASE = 44,
-	K_FUTEX_WAIT = 45, K_FUTEX_WAKE = 46, K_POLL = 47,
+	K_FUTEX_WAIT = 45, K_FUTEX_WAKE = 46, K_POLL = 47, K_TTY_MODE = 48,
+	K_THREAD_INTERRUPT = 49,
 };
+
+/* Kern's console modes (tty_mode). */
+enum { TTY_CANONICAL = 1, TTY_ECHO = 2 };
 
 /* Kern's stat kinds. */
 enum { KIND_FILE = 1, KIND_DIR = 2, KIND_DEVICE = 3, KIND_PIPE = 4 };
@@ -200,23 +205,43 @@ static long do_getdents(long fd, char *buf, long len)
 	return used;
 }
 
+/* The console is the only terminal. Its termios settings are fixed but for
+ * ICANON and ECHO, which are Kern's console modes (TCGETS's struct is
+ * musl's struct termios, which is what tcgetattr passes). */
 static long do_ioctl(long fd, long req, long arg)
 {
 	long kind = fd_kind(fd);
 	if (kind < 0) return kind;
-	/* Only the console is a terminal. */
 	if (kind != KIND_DEVICE) return -ENOTTY;
+	long mode = kern(K_TTY_MODE, fd, -1, 0, 0, 0);
+	if (mode < 0) return mode; /* /dev/null: ENOTTY */
 	switch (req) {
 	case TIOCGWINSZ: {
 		struct winsize *ws = (void *)arg;
 		*ws = (struct winsize){ .ws_row = 25, .ws_col = 80 };
 		return 0;
 	}
-	case TCGETS:
-		memset((void *)arg, 0, 60); /* struct termios as the kernel has it */
+	case TCGETS: {
+		struct termios *t = (void *)arg;
+		memset(t, 0, sizeof *t);
+		t->c_iflag = ICRNL;
+		t->c_oflag = OPOST | ONLCR;
+		t->c_cflag = CS8 | CREAD | B38400;
+		t->c_lflag = ISIG | IEXTEN | (mode & TTY_CANONICAL ? ICANON | ECHOE | ECHOK : 0)
+		             | (mode & TTY_ECHO ? ECHO : 0);
+		t->c_cc[VINTR] = 3;
+		t->c_cc[VERASE] = 8;
+		t->c_cc[VKILL] = 0x15;
+		t->c_cc[VEOF] = 4;
+		t->c_cc[VMIN] = 1;
+		t->__c_ispeed = t->__c_ospeed = B38400;
 		return 0;
-	case TCSETS: case TCSETSW: case TCSETSF:
-		return 0;
+	}
+	case TCSETS: case TCSETSW: case TCSETSF: {
+		const struct termios *t = (const void *)arg;
+		mode = (t->c_lflag & ICANON ? TTY_CANONICAL : 0) | (t->c_lflag & ECHO ? TTY_ECHO : 0);
+		return kern(K_TTY_MODE, fd, mode, 0, 0, 0) < 0 ? -EINVAL : 0;
+	}
 	}
 	return -EINVAL;
 }
@@ -366,12 +391,19 @@ static long do_clock_gettime(long clock, struct timespec *ts)
 	return 0;
 }
 
-static long do_sleep(long clock, long flags, const struct timespec *req)
+static long do_sleep(long clock, long flags, const struct timespec *req, struct timespec *rem)
 {
 	long ms = ms_of(req);
 	if (flags & TIMER_ABSTIME) ms -= now_ms(clock);
-	if (ms > 0) kern(K_SLEEP_MS, ms, 0, 0, 0, 0);
-	return 0;
+	if (ms <= 0) return 0;
+	long start = now_ms(CLOCK_MONOTONIC);
+	long r = kern(K_SLEEP_MS, ms, 0, 0, 0, 0);
+	if (r == -EINTR && rem && !(flags & TIMER_ABSTIME)) {
+		long left = ms - (now_ms(CLOCK_MONOTONIC) - start);
+		if (left < 0) left = 0;
+		*rem = (struct timespec){ .tv_sec = left / 1000, .tv_nsec = left % 1000 * 1000000 };
+	}
+	return r;
 }
 
 /* ------------------------------------------------------------ poll, select */
@@ -555,8 +587,8 @@ hidden long __kern_syscall(long n, long a, long b, long c, long d, long e, long 
 
 	/* time */
 	case SYS_clock_gettime: return do_clock_gettime(a, (void *)b);
-	case SYS_nanosleep: return do_sleep(CLOCK_MONOTONIC, 0, (void *)a);
-	case SYS_clock_nanosleep: return do_sleep(a, b, (void *)c);
+	case SYS_nanosleep: return do_sleep(CLOCK_MONOTONIC, 0, (void *)a, (void *)b);
+	case SYS_clock_nanosleep: return do_sleep(a, b, (void *)c, (void *)d);
 	}
 	return -ENOSYS;
 }

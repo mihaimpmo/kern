@@ -5,7 +5,7 @@
 //!
 //! Processes and time (process.rs):
 //!    0 exit(code)                          6 uptime_ms()
-//!    3 getpid()                            4 sleep_ms(ms)
+//!    3 getpid()                            4 sleep_ms(ms)   EINTR if cut short
 //!    5 yield()                            10 sysinfo(buf: *mut [u64; 9])
 //!    7 spawn(path, len, argv, argc, actions, count) -> pid
 //!        with `count` actions (posix_spawn's file actions: close, dup2,
@@ -36,6 +36,10 @@
 //!   29 pipe(fds: *mut [u64; 2], flags)    (read end, write end)
 //!   47 poll(fds: *mut [pollfd], n, timeout_ms) -> ready entries
 //!        Linux's pollfd and POLL* bits; timeout -1: none, 0: don't wait
+//!   48 tty_mode(fd, mode) -> the old mode   fd must be the console (else
+//!        ENOTTY); mode bits 1 canonical (line editing: a read returns a
+//!        line, Ctrl+D on an empty line an end of file) and 2 echo; mode
+//!        u64::MAX only asks
 //!
 //! Descriptors opened with O_CLOEXEC (open, pipe, dup) aren't passed on to
 //! spawned children; dup2 always makes an inheritable one.
@@ -67,6 +71,9 @@
 //!        limit); EAGAIN if it doesn't hold, EINTR, ETIMEDOUT
 //!   46 futex_wake(addr: *u32, n) -> how many of its sleepers were woken
 //!        (futex.rs; the thread_create exit word is woken this way too)
+//!   49 thread_interrupt(tid)   thread tid of this process gives up its
+//!        interruptible wait (sleep, a read that blocks, wait, futex_wait,
+//!        poll, ...) with EINTR, or its next one; C's pthread_cancel
 //!
 //! Exit statuses (wait, try_wait) are the exit code in the low 32 bits, or
 //! 1 << 32 | signal for a process that was killed. CPU faults in user mode
@@ -117,6 +124,7 @@ pub const EFAULT: Errno = Errno(14);
 pub const EEXIST: Errno = Errno(17);
 pub const EXDEV: Errno = Errno(18);
 pub const ENOTDIR: Errno = Errno(20);
+pub const ENOTTY: Errno = Errno(25);
 pub const EPIPE: Errno = Errno(32);
 pub const ERANGE: Errno = Errno(34);
 pub const EISDIR: Errno = Errno(21);
@@ -317,10 +325,7 @@ fn call(f: &mut SyscallFrame) -> SysResult {
         1 => file::write(a0, a1, a2),
         2 => file::read(a0, a1, a2),
         3 => Ok(task::current_pid()),
-        4 => {
-            task::sleep_ms(a0);
-            Ok(0)
-        }
+        4 => task::sleep_ms(a0).map(|()| 0).map_err(|_| EINTR),
         5 => {
             task::yield_now();
             Ok(0)
@@ -364,6 +369,8 @@ fn call(f: &mut SyscallFrame) -> SysResult {
         44 => process::set_fs_base(a0),
         45 => futex::wait(a0, a1, a2),
         47 => file::poll(a0, a1, a2),
+        48 => file::tty_mode(a0, a1),
+        49 => process::interrupt_thread(a0),
         46 => futex::wake_syscall(a0, a1),
         _ => Err(ENOSYS),
     }

@@ -5,9 +5,10 @@
      __syscall_cp_asm(&self->cancel, nr, u, v, w, x, y, z)
        -> __kern_syscall(nr, u, v, w, x, y, z)
 
-   A thread blocked inside the call can't be cancelled asynchronously (the
-   interrupted address is never between __cp_begin and __cp_end at a point
-   where jumping to __cp_cancel is safe): cancellation is only seen on entry. */
+   Nothing redirects a thread to __cp_cancel from a signal handler (Kern
+   has no SIGCANCEL): a cancellation request is seen here on entry, or as
+   the call failing with EINTR, which pthread_cancel causes through Kern's
+   thread_interrupt (see src/thread/pthread_cancel.c). */
 .text
 .global __cp_begin
 .hidden __cp_begin

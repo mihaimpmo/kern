@@ -37,6 +37,7 @@ impl Ring {
             self.head = next;
         }
     }
+
     fn is_empty(&self) -> bool {
         self.head == self.tail
     }
@@ -51,6 +52,113 @@ impl Ring {
     }
 }
 
+/// Console modes (syscall `tty_mode`), as in termios's c_lflag.
+pub const CANONICAL: u32 = 1;
+pub const ECHO: u32 = 2;
+const MODES: u32 = CANONICAL | ECHO;
+
+const BACKSPACE: u8 = 8;
+const DELETE: u8 = 0x7f;
+const CTRL_D: u8 = 4;
+const CTRL_U: u8 = 0x15;
+const ESC: u8 = 0x1b;
+
+/// What has been typed: `ready` can be read now; in canonical mode, the line
+/// being edited waits in `line` until Enter (or Ctrl+D) hands it over.
+struct Input {
+    ready: Ring,
+    line: [u8; 255],
+    len: usize,
+    mode: u32,
+    /// Ctrl+D presses on an empty line, each one an end of file for a read.
+    eofs: usize,
+}
+
+impl Input {
+    /// Hand over the line being edited.
+    fn finish_line(&mut self) {
+        for i in 0..self.len {
+            self.ready.push(self.line[i]);
+        }
+        self.len = 0;
+    }
+
+    /// Take one typed byte; puts what to show into `echo`.
+    fn take(&mut self, b: u8, echo: &mut Echo) {
+        if self.mode & CANONICAL == 0 {
+            self.ready.push(b);
+            if self.mode & ECHO != 0 {
+                echo.push(&[b]);
+            }
+            return;
+        }
+        let show = self.mode & ECHO != 0;
+        match b {
+            b'\n' => {
+                if self.len < self.line.len() {
+                    self.line[self.len] = b;
+                    self.len += 1;
+                }
+                self.finish_line();
+                if show {
+                    echo.push(b"\n");
+                }
+            }
+            BACKSPACE | DELETE => {
+                if self.len > 0 {
+                    self.len -= 1;
+                    if show {
+                        echo.push(b"\x08 \x08");
+                    }
+                }
+            }
+            CTRL_U => {
+                while self.len > 0 {
+                    self.len -= 1;
+                    if show {
+                        echo.push(b"\x08 \x08");
+                    }
+                }
+            }
+            CTRL_D if self.len == 0 => self.eofs += 1,
+            CTRL_D => self.finish_line(),
+            CTRL_C => {
+                // No foreground job to interrupt: abandon the line.
+                self.len = 0;
+                if show {
+                    echo.push(b"^C\n");
+                }
+            }
+            _ if self.len < self.line.len() - 1 => {
+                // One byte is kept for the newline.
+                self.line[self.len] = b;
+                self.len += 1;
+                if show {
+                    echo.push(&[b]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Bytes to echo, collected under the input lock and written after it.
+struct Echo {
+    buf: [u8; 3 * 256],
+    len: usize,
+}
+
+impl Echo {
+    fn push(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
+        }
+    }
+}
+
 struct Modifiers {
     shift: bool,
     ctrl: bool,
@@ -58,7 +166,13 @@ struct Modifiers {
     extended: bool,
 }
 
-static BUFFER: SpinLock<Ring> = SpinLock::new(Ring { buf: [0; 256], head: 0, tail: 0 });
+static INPUT: SpinLock<Input> = SpinLock::new(Input {
+    ready: Ring { buf: [0; 256], head: 0, tail: 0 },
+    line: [0; 255],
+    len: 0,
+    mode: CANONICAL | ECHO,
+    eofs: 0,
+});
 /// Only the interrupt handler uses this; the lock just makes that explicit.
 static MODS: SpinLock<Modifiers> = SpinLock::new(Modifiers { shift: false, ctrl: false, caps: false, extended: false });
 static READERS: WaitQueue = WaitQueue::new();
@@ -180,35 +294,73 @@ fn push_bytes(bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
+    let mut echo = Echo { buf: [0; 3 * 256], len: 0 };
     {
-        let mut buf = BUFFER.lock();
-        for &b in bytes {
-            buf.push(b);
+        let mut input = INPUT.lock();
+        // An escape sequence (an arrow key) means nothing to a line being
+        // edited here; only a program doing its own editing gets one.
+        if input.mode & CANONICAL != 0 && bytes.len() > 1 && bytes[0] == ESC {
+            return;
         }
+        for &b in bytes {
+            input.take(b, &mut echo);
+        }
+    }
+    if echo.len > 0 {
+        crate::console::write_bytes(&echo.buf[..echo.len]);
     }
     READERS.wake_all();
     crate::fs::poll::changed();
 }
 
-/// Whether a key is waiting to be read.
+/// Set the console's mode (CANONICAL, ECHO) if `new` is given; returns the
+/// mode it had. Leaving canonical mode hands over a half-typed line.
+pub fn mode(new: Option<u32>) -> Result<u32, ()> {
+    let mut input = INPUT.lock();
+    let old = input.mode;
+    if let Some(new) = new {
+        if new & !MODES != 0 {
+            return Err(());
+        }
+        if new & CANONICAL == 0 {
+            input.finish_line();
+            input.eofs = 0;
+        }
+        input.mode = new;
+    }
+    drop(input);
+    if new.is_some() {
+        READERS.wake_all();
+        crate::fs::poll::changed();
+    }
+    Ok(old)
+}
+
+/// Whether a read would return at once.
 pub fn has_input() -> bool {
-    !BUFFER.lock().is_empty()
+    let input = INPUT.lock();
+    !input.ready.is_empty() || input.eofs > 0
 }
 
 /// Read up to `out.len()` bytes, blocking until at least one is available
-/// or a signal arrives.
+/// or a signal arrives. In canonical mode that is a line (or what fits of
+/// it), and 0 after Ctrl+D on an empty line.
 pub fn read(out: &mut [u8]) -> Result<usize, Interrupted> {
     if out.is_empty() {
         return Ok(0);
     }
-    let mut buf = BUFFER.lock();
+    let mut input = INPUT.lock();
     loop {
+        let canonical = input.mode & CANONICAL != 0;
         let mut n = 0;
         while n < out.len() {
-            match buf.pop() {
+            match input.ready.pop() {
                 Some(b) => {
                     out[n] = b;
                     n += 1;
+                    if canonical && b == b'\n' {
+                        break;
+                    }
                 }
                 None => break,
             }
@@ -216,6 +368,10 @@ pub fn read(out: &mut [u8]) -> Result<usize, Interrupted> {
         if n > 0 {
             return Ok(n);
         }
-        buf = READERS.wait_interruptible(buf)?;
+        if input.eofs > 0 {
+            input.eofs -= 1;
+            return Ok(0);
+        }
+        input = READERS.wait_interruptible(input)?;
     }
 }

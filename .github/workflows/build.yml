@@ -32,12 +32,14 @@ jobs:
             kernel
             user
 
-      # musl, built with Kern's overlay (see libc/): only rebuilt when the
-      # overlay or the build rules change.
+      # musl, built with Kern's overlay (see libc/), and Lua's source: only
+      # fetched and rebuilt when the overlay or the build rules change.
       - uses: actions/cache@v4
         with:
-          path: musl
-          key: musl-${{ hashFiles('libc/**', 'Makefile') }}
+          path: |
+            musl
+            lua
+          key: musl-lua-${{ hashFiles('libc/**', 'Makefile') }}
 
       - name: Build
         run: make

@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -338,6 +339,129 @@ static void threads(void)
 	CHECK("pthread_self and pthread_equal", pthread_equal(pthread_self(), pthread_self()) && !pthread_equal(pthread_self(), ts[0]));
 }
 
+/* ---------------------------------------------------------- cancellation */
+
+static int cancel_pipe[2];
+static sem_t cancel_ready;
+static pthread_mutex_t cancel_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cancel_never = PTHREAD_COND_INITIALIZER;
+static volatile int cleaned_up, survived;
+
+static void *block_in_read(void *arg)
+{
+	char c;
+	(void)arg;
+	sem_post(&cancel_ready);
+	read(cancel_pipe[0], &c, 1);
+	return 0;
+}
+
+static void *block_in_sleep(void *arg)
+{
+	(void)arg;
+	sem_post(&cancel_ready);
+	sleep(100);
+	return 0;
+}
+
+static void unlock_and_note(void *arg)
+{
+	pthread_mutex_unlock(arg);
+	cleaned_up = 1;
+}
+
+static void *block_in_cond_wait(void *arg)
+{
+	(void)arg;
+	pthread_mutex_lock(&cancel_lock);
+	pthread_cleanup_push(unlock_and_note, &cancel_lock);
+	sem_post(&cancel_ready);
+	for (;;) pthread_cond_wait(&cancel_never, &cancel_lock);
+	pthread_cleanup_pop(1);
+	return 0;
+}
+
+static void *cancel_later(void *arg)
+{
+	(void)arg;
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, 0);
+	sem_post(&cancel_ready);
+	usleep(50000); /* cancelled meanwhile; may end early, with EINTR */
+	survived = 1;
+	pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, 0);
+	pthread_testcancel();
+	return 0;
+}
+
+static void *spin_until_cancelled(void *arg)
+{
+	(void)arg;
+	sem_post(&cancel_ready);
+	for (;;) pthread_testcancel();
+	return 0;
+}
+
+/* Start `fn`, cancel it once it says it's ready (plus a moment, to let it
+ * block), and join it: whether it ended cancelled, in under a second. */
+static int cancelled(void *(*fn)(void *))
+{
+	pthread_t t;
+	void *ret = 0;
+	if (pthread_create(&t, 0, fn, 0)) return 0;
+	sem_wait(&cancel_ready);
+	usleep(20000);
+	long t0 = ms_now(CLOCK_MONOTONIC);
+	pthread_cancel(t);
+	pthread_join(t, &ret);
+	return ret == PTHREAD_CANCELED && ms_now(CLOCK_MONOTONIC) - t0 < 1000;
+}
+
+static void on_usr1(int sig)
+{
+	(void)sig;
+}
+
+static void *signal_later(void *arg)
+{
+	(void)arg;
+	usleep(30000);
+	kill(getpid(), SIGUSR1);
+	return 0;
+}
+
+static void cancellation(void)
+{
+	sem_init(&cancel_ready, 0, 0);
+	pipe(cancel_pipe);
+	CHECK("pthread_cancel: a thread blocked in read", cancelled(block_in_read));
+	CHECK("pthread_cancel: a thread blocked in sleep", cancelled(block_in_sleep));
+	CHECK("pthread_cancel: a thread in pthread_cond_wait runs its cleanup",
+	      cancelled(block_in_cond_wait) && cleaned_up && pthread_mutex_trylock(&cancel_lock) == 0);
+	pthread_mutex_unlock(&cancel_lock);
+	CHECK("pthread_cancel waits while cancellation is disabled", cancelled(cancel_later) && survived);
+	CHECK("pthread_cancel: a thread at pthread_testcancel", cancelled(spin_until_cancelled));
+	close(cancel_pipe[0]);
+	close(cancel_pipe[1]);
+
+	/* A signal cuts nanosleep short, with the time left. */
+	struct sigaction sa = {.sa_handler = on_usr1}, old;
+	sigaction(SIGUSR1, &sa, &old);
+	sigset_t usr1, saved;
+	sigemptyset(&usr1);
+	sigaddset(&usr1, SIGUSR1);
+	pthread_t t;
+	pthread_sigmask(SIG_BLOCK, &usr1, &saved);   /* the new thread blocks it... */
+	pthread_create(&t, 0, signal_later, 0);
+	pthread_sigmask(SIG_SETMASK, &saved, 0);    /* ...so it comes here */
+	struct timespec req = {.tv_sec = 2}, rem = {0};
+	int r = nanosleep(&req, &rem);
+	int e = errno;
+	pthread_join(t, 0);
+	sigaction(SIGUSR1, &old, 0);
+	CHECK("a signal cuts nanosleep short, with the time left",
+	      r == -1 && e == EINTR && rem.tv_sec >= 1 && rem.tv_sec < 2);
+}
+
 /* ------------------------------------------------------------ processes */
 
 /* Read what's left in `fd` into buf (NUL-terminated). */
@@ -621,6 +745,23 @@ static void polling(void)
 	CHECK("poll on a closed descriptor is POLLNVAL", poll(&bad, 1, 0) == 1 && bad.revents == POLLNVAL);
 }
 
+/* ---------------------------------------------------------- the terminal */
+
+static void terminal(void)
+{
+	struct termios t, raw, now;
+	int con = open("/dev/console", O_RDWR), null = open("/dev/null", O_RDWR);
+	CHECK("the console is a terminal, /dev/null isn't", isatty(con) && !isatty(null) && errno == ENOTTY);
+	CHECK("tcgetattr: canonical, with echo", !tcgetattr(con, &t) && (t.c_lflag & (ICANON | ECHO)) == (ICANON | ECHO)
+	      && t.c_cc[VEOF] == 4);
+	raw = t;
+	cfmakeraw(&raw);
+	CHECK("tcsetattr to raw mode", !tcsetattr(con, TCSANOW, &raw) && !tcgetattr(con, &now) && !(now.c_lflag & (ICANON | ECHO)));
+	CHECK("tcsetattr back", !tcsetattr(con, TCSANOW, &t) && !tcgetattr(con, &now) && (now.c_lflag & ICANON));
+	close(con);
+	close(null);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc >= 3 && !strcmp(argv[1], "exec")) {
@@ -656,12 +797,14 @@ int main(int argc, char **argv)
 	timing();
 	tls();
 	threads();
+	cancellation();
 	spawning();
 	environment();
 	inheritance();
 	group_waits();
 	siginfo();
 	polling();
+	terminal();
 	printf("  c: %d checks, %d failed\n", run, failed);
 	return failed;
 }
